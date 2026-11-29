@@ -845,6 +845,7 @@ def run_screen(model_path, inputs, out_prefix: Path,
                cluster_max_reads: int = 64, min_overlap: int = 30,
                pack_below: int = 300, pool_reads: bool = False,
                host_filter=None, host_min_contain: float = 0.5,
+               read_block: int = 500_000,
                unit_conf_tau: float = 0.65, margin_tau: float = 0.50,
                novel_conf_tau: float = 0.75, ood_tau: float = 0.35,
                min_confirm_units: int = 3, min_confirm_bp: int = 450,
@@ -880,7 +881,7 @@ def run_screen(model_path, inputs, out_prefix: Path,
         cluster_max_kmer_freq=cluster_max_kmer_freq,
         cluster_max_reads=cluster_max_reads, min_overlap=min_overlap,
         pack_below=pack_below, pool_reads=pool_reads,
-        host_filter=host_filter, host_min_contain=host_min_contain,
+        read_block=read_block, host_filter=host_filter, host_min_contain=host_min_contain,
         verbose=verbose)
     mode = stats.mode
     if verbose:

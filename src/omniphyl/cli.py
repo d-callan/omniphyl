@@ -136,6 +136,13 @@ def _common_unit_args(ap):
                     help="skip unitig assembly: clusters only define "
                          "pooling groups, each member read is its own "
                          "model input")
+    cl.add_argument("--read-block", type=int, default=500_000,
+                    help="reads are buffered in blocks of this many "
+                         "records while building the disk-backed "
+                         "k-mer index, bounding peak memory on "
+                         "metagenome-scale inputs (default: 500000). "
+                         "Clustering itself is global — this only "
+                         "affects I/O granularity, not results")
     ap.add_argument("--host-filter", type=Path, default=None,
                     help="host reference FASTA (e.g. GRCh38): reads/"
                          "contigs whose canonical-kmer containment in "
@@ -278,6 +285,7 @@ def main(argv=None) -> int:
             domain_threshold=args.domain_threshold,
             host_filter=args.host_filter,
             host_min_contain=args.host_min_contain,
+            read_block=args.read_block,
             verbose=not args.quiet)
     elif args.cmd == "screen":
         from .screen import run_screen
@@ -299,6 +307,7 @@ def main(argv=None) -> int:
             pack_below=args.pack_below,
             pool_reads=args.pool_reads,
             host_filter=args.host_filter,
+            read_block=args.read_block,
             host_min_contain=args.host_min_contain,
             unit_conf_tau=args.unit_conf_tau,
             margin_tau=args.margin_tau,

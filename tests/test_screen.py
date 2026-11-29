@@ -473,6 +473,46 @@ def test_profile_refactor_parity():
         assert exp < 20000 and exp == 4166, exp
 
 
+def test_build_units_read_blocks():
+    """cluster_reads_streamed keeps the k-mer index on disk in hash
+    partitions but clusters globally — read_block granularity must not
+    change results vs. the single-shot path, only memory usage."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        rng = np.random.default_rng(5)
+        marker = _rand_seq(rng, 500)
+        recs = [(f"bg{i}", _rand_seq(rng, 500)) for i in range(8)]
+        recs += [(f"m{i}", marker) for i in range(4)]
+        fq = _read_fasta(tmp, "reads.fna", recs)
+
+        base_u, base_s = build_units([fq], mode="precontig",
+                                     read_block=len(recs),
+                                     verbose=False)
+        blk_u, blk_s = build_units([fq], mode="precontig",
+                                   read_block=2, verbose=False)
+        # read accounting is identical
+        assert base_s.n_raw_records == blk_s.n_raw_records == len(recs)
+        assert base_s.retained_reads == blk_s.retained_reads == len(recs)
+        assert base_s.raw_bp == blk_s.raw_bp
+        # globally-exact clustering: identical units modulo order
+        def norm(units):
+            return sorted((tuple(sorted(u["members"])),
+                           tuple(sorted(u["seqs"]))) for u in units)
+        assert norm(blk_u) == norm(base_u)
+        # the 4 identical marker reads pool into one cluster
+        mk_units = [u for u in base_u
+                    if any(m.startswith("m") for m in u["members"])]
+        assert len(mk_units) == 1
+        assert sorted(mk_units[0]["members"]) == [f"m{i}"
+                                                 for i in range(4)]
+
+        # raw mode blocks identically — one unit per read
+        raw_u, raw_s = build_units([fq], mode="raw", read_block=3,
+                                   verbose=False)
+        assert raw_s.n_units == len(recs)
+        assert {u["id"] for u in raw_u} == {r for r, _ in recs}
+
+
 def test_spike_in_confirmed_putative_suppressed():
     """Invariant 3: 4 pathogen reads in 200 background -> CONFIRMED +
     CRITICAL; 1 strong read -> PUTATIVE; 1 weak-margin read -> CLEAR."""

@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import heapq
 import json
+import shutil
+import tempfile
+from array import array
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -302,6 +305,212 @@ def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
     return out
 
 
+# ---------------------------------------------------------------------
+
+
+# on-disk record for one (canonical k-mer id, retained-read index) pair
+_PAIR_DT = np.dtype([("k", "<i8"), ("r", "<i4")])
+# k-mer hash partitions: every occurrence of a k-mer lands in the same
+# partition file, so per-k-mer groups are complete partition-locally
+STREAM_PARTS = 64
+# cluster-member seq buckets on the gather pass
+STREAM_BUCKETS = 64
+
+
+def cluster_reads_streamed(inputs, reads2=None, workdir=None,
+                           read_block=500_000,
+                           mask_km=None, mask_min_contain=0.5, mask_k=21,
+                           stats: dict | None = None,
+                           n_partitions: int = STREAM_PARTS,
+                           k: int = 21, min_shared: int = 2,
+                           max_kmer_freq: float = 0.10,
+                           max_cluster_reads: int = 64,
+                           min_overlap: int = 30, assemble: bool = True,
+                           verbose: bool = True) -> Iterator:
+    """Shared-kmer clustering over streamed reads — same result as
+    cluster_reads on the full input, but memory stays bounded at
+    ~one read block + one k-mer partition + the edge dict.
+
+    Pass 1 streams reads (masking per block) and appends each read's
+    unique canonical k-mers as (kmer, read_idx) records to one of
+    n_partitions disk files hashed by k-mer — same k-mer -> same
+    partition, so k-mer groups are complete within a partition. Pass 2
+    sorts each partition once and folds passing k-mer groups into a
+    GLOBAL edge-count dict + union-find over all reads (the canonical
+    (-count, pair) edge order makes ties resolve identically to the
+    in-memory path). Pass 3 streams reads again with the same masking:
+    reads outside any multi-member cluster are yielded immediately as
+    singleton groups; clustered members are bucketed by cluster id on
+    disk, then grouped and assembled per bucket.
+
+    Yields (member_ids, useqs, member_bp) tuples in a deterministic but
+    different order than cluster_reads (singletons first, in read
+    order, then assembled clusters bucket by bucket). stats receives
+    n_raw, raw_bp, n_masked, masked_bp, n_reads, n_pairs, n_clusters.
+
+    Known residual: the shared-edge dict is global in RAM — the same
+    bound the in-memory path already had (mitigated by the group-member
+    cap), not a new one.
+    """
+    if stats is None:
+        stats = {}
+    cleanup = workdir is None
+    tmp = Path(workdir or tempfile.mkdtemp(prefix="omniphyl_clust_"))
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        # ---- pass 1: reads -> partitioned (kmer, rid) index on disk
+        pfs = [open(tmp / f"kp{p}.bin", "wb")
+               for p in range(n_partitions)]
+        n_raw = raw_bp = n_masked = masked_bp = rid = 0
+        for ids, seqs in _read_blocks(inputs, reads2, read_block):
+            blk_bp = sum(len(s) for s in seqs)
+            n_raw += len(ids)
+            raw_bp += blk_bp
+            if mask_km is not None:
+                ids, seqs, dropped = _host_masked(
+                    ids, seqs, mask_km, k=mask_k,
+                    min_contain=mask_min_contain)
+                n_masked += dropped
+                masked_bp += blk_bp - sum(len(s) for s in seqs)
+            for _name, s in zip(ids, seqs):
+                kids = np.unique(_kmer_ids(s, k))
+                if kids.size:
+                    rec = np.empty(kids.size, dtype=_PAIR_DT)
+                    rec["k"] = kids
+                    rec["r"] = rid
+                    for p, grp in groupby_parts(rec, n_partitions):
+                        grp.tofile(pfs[p])
+                rid += 1
+        for f in pfs:
+            f.close()
+        stats.update(n_raw=n_raw, raw_bp=raw_bp, n_masked=n_masked,
+                     masked_bp=masked_bp, n_reads=rid)
+        if mask_km is not None and verbose:
+            print(f"  host filter: dropped {n_masked:,} of {n_raw:,} "
+                  "reads")
+        n = rid
+
+        # ---- pass 2: per-partition k-mer groups -> global edge counts
+        shared: dict[tuple[int, int], int] = defaultdict(int)
+        cap = max(MIN_FREQ_CAP, int(max_kmer_freq * n))
+        for p in range(n_partitions):
+            fp = tmp / f"kp{p}.bin"
+            a = np.fromfile(fp, dtype=_PAIR_DT) if fp.exists() \
+                else np.empty(0, dtype=_PAIR_DT)
+            if not a.size:
+                continue
+            a = a[np.argsort(a["k"])]
+            ks, rs = a["k"], a["r"]
+            starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
+            ends = np.r_[starts[1:], len(ks)]
+            for st, en in zip(starts.tolist(), ends.tolist()):
+                m = en - st
+                if (m < 2 or m > cap or m > MAX_GROUP_MEMBERS or
+                        _kmer_base_entropy(int(ks[st]), k)
+                        < KMER_MIN_ENTROPY):
+                    continue
+                mem = rs[st:en]
+                for ai in range(m):
+                    ia = int(mem[ai])
+                    for bi in range(ai + 1, m):
+                        shared[(ia, int(mem[bi]))] += 1
+        stats["n_pairs"] = sum(
+            (tmp / f"kp{p}.bin").stat().st_size // _PAIR_DT.itemsize
+            for p in range(n_partitions)
+            if (tmp / f"kp{p}.bin").exists())
+
+        # ---- union-find over ALL reads (identical to cluster_reads)
+        parent = array("i", range(n))
+        size = array("i", [1] * n)
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for (i, j), cnt in sorted(shared.items(),
+                                  key=lambda kv: (-kv[1], kv[0])):
+            if cnt < min_shared:
+                continue
+            ri_, rj_ = find(i), find(j)
+            if ri_ == rj_ or size[ri_] + size[rj_] > max_cluster_reads:
+                continue
+            parent[rj_] = ri_
+            size[ri_] += size[rj_]
+
+        touched = set()
+        for i, j in shared:
+            touched.add(i)
+            touched.add(j)
+        del shared
+
+        # rid -> cluster id for reads in multi-member clusters
+        rid2cid = array("i", [-1] * n)
+        cid_of = {}
+        for i in touched:
+            r = find(i)
+            if size[r] > 1:
+                if r not in cid_of:
+                    cid_of[r] = len(cid_of)
+                rid2cid[i] = cid_of[r]
+        stats["n_clusters"] = len(cid_of)
+
+        # ---- pass 3: re-stream reads; singletons yield, members bucket
+        bfs = [open(tmp / f"cb{b}.tsv", "w")
+               for b in range(STREAM_BUCKETS)]
+        rid = 0
+        for ids, seqs in _read_blocks(inputs, reads2, read_block):
+            if mask_km is not None:
+                ids, seqs, _d = _host_masked(
+                    ids, seqs, mask_km, k=mask_k,
+                    min_contain=mask_min_contain)
+            for name, s in zip(ids, seqs):
+                c = rid2cid[rid]
+                rid += 1
+                if c < 0:
+                    yield ([name], [s], len(s))
+                else:
+                    bfs[c % STREAM_BUCKETS].write(f"{c}\t{name}\t{s}\n")
+        for f in bfs:
+            f.close()
+
+        for b in range(STREAM_BUCKETS):
+            bp_ = tmp / f"cb{b}.tsv"
+            if not bp_.exists() or not bp_.stat().st_size:
+                continue
+            by: dict[int, tuple[list, list]] = {}
+            with open(bp_) as fh:
+                for ln in fh:
+                    cid_s, nm, sq = ln.rstrip("\n").split("\t", 2)
+                    names, sqs = by.setdefault(int(cid_s), ([], []))
+                    names.append(nm)
+                    sqs.append(sq)
+            for _cid, (nms, sqs) in by.items():
+                if len(nms) > 1 and assemble:
+                    useqs = assemble_cluster(sqs,
+                                             min_overlap=min_overlap)
+                else:
+                    useqs = list(sqs)
+                yield (nms, useqs, sum(len(s) for s in sqs))
+    finally:
+        if cleanup:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def groupby_parts(rec: np.ndarray, n_parts: int) -> Iterator:
+    """Yield (partition, sub-records) groups of a (kmer, rid) record
+    array, partitioning on a mixed k-mer hash so common vs rare k-mers
+    spread evenly across partitions."""
+    parts = ((rec["k"] >> 16) ^ rec["k"]) % n_parts
+    order = np.argsort(parts, kind="stable")
+    ps, rs = parts[order], rec[order]
+    starts = np.flatnonzero(np.r_[True, ps[1:] != ps[:-1]])
+    ends = np.r_[starts[1:], len(ps)]
+    for st, en in zip(starts.tolist(), ends.tolist()):
+        yield int(ps[st]), rs[st:en]
+
+
 def pack_fragments(seqs: list[str], max_chunk: int = MAX_INPUT,
                    sep: str = "NNNNN") -> list[str]:
     """'N'-join short unit seqs into <= max_chunk fragments, each seq
@@ -442,6 +651,31 @@ def resolve_input_mode(inputs, mode: str = "auto") -> str:
     return mode
 
 
+def _read_blocks(inputs, reads2, block_size: int):
+    """Yield (ids, seqs) blocks over read inputs, <= block_size
+    records each. Keeps build_units' peak memory bounded on
+    metagenome-scale inputs (the k-mer clustering index is
+    all-in-memory at ~30 B/read-kmer; unbounded loads OOM'd a Kaggle
+    VM at ~14M pairs). Each block is clustered independently, so
+    clusters cannot span block boundaries -- a harmless approximation
+    here because cluster membership is already capped at
+    max_cluster_reads reads."""
+    if reads2:
+        it = iter_paired_sequences(Path(inputs[0]), Path(reads2))
+    else:
+        it = (rec for path in inputs
+              for rec in iter_sequences(Path(path)))
+    ids, seqs = [], []
+    for rid, s, _c in it:
+        ids.append(rid)
+        seqs.append(s)
+        if len(ids) >= block_size:
+            yield ids, seqs
+            ids, seqs = [], []
+    if ids:
+        yield ids, seqs
+
+
 def build_units(inputs, mode: str = "auto", reads2=None,
                 window: int = 500, stride: int = 250,
                 cluster_k: int = 21, cluster_min_shared: int = 2,
@@ -453,6 +687,7 @@ def build_units(inputs, mode: str = "auto", reads2=None,
                 host_filter=None,
                 host_min_contain: float = 0.5,
                 extra_mask_kmers: set | None = None,
+                read_block: int = 500_000,
                 verbose: bool = True) -> tuple:
     """Load input sequences -> (units, UnitBuildStats).
 
@@ -506,66 +741,65 @@ def build_units(inputs, mode: str = "auto", reads2=None,
                              if u["id"] not in keep)
             host_dropped_bp = dropped_bp
             units = [u for u in units if u["id"] in keep]
-    elif mode in ("precontig", "raw"):
-        ids, seqs = [], []
-        if reads2:
-            for rid, s, _c in iter_paired_sequences(Path(inputs[0]),
-                                                    Path(reads2)):
-                ids.append(rid)
-                seqs.append(s)
-        else:
-            for path in inputs:
-                for rid, s, _c in iter_sequences(Path(path)):
-                    ids.append(rid)
-                    seqs.append(s)
-        n_raw_records = len(ids)
-        raw_bp = sum(len(s) for s in seqs)
-        if mask_km is not None:
-            pre_n = len(ids)
-            ids, seqs, n_host_dropped = _host_masked(
-                ids, seqs, mask_km, k=cluster_k,
-                min_contain=host_min_contain)
-            host_dropped_bp = raw_bp - sum(len(s) for s in seqs)
-            if verbose:
-                print(f"  host filter: dropped {n_host_dropped:,} "
-                      f"of {pre_n:,} reads")
-        if mode == "precontig":
-            groups = cluster_reads(ids, seqs, k=cluster_k,
-                                   min_shared=cluster_min_shared,
-                                   max_kmer_freq=cluster_max_kmer_freq,
-                                   max_cluster_reads=cluster_max_reads,
-                                   min_overlap=min_overlap,
-                                   assemble=not pool_reads)
-            by_id = dict(zip(ids, seqs))
-            for gi, (members, useqs) in enumerate(groups):
-                if pool_reads:
-                    # cluster defines the pooling group only; each
-                    # member read is its own real model input
-                    frags = useqs
-                    virt = [False] * len(frags)
-                else:
-                    # >= pack_below = real pre-contig windows; shorter
-                    # leftovers 'N'-packed into <=500 bp virtual frags
-                    big = [s for s in useqs if len(s) >= pack_below]
-                    frags = big + pack_fragments(
-                        [s for s in useqs if len(s) < pack_below])
-                    virt = [False] * len(big) + \
-                        [True] * (len(frags) - len(big))
-                ws, wvirt = [], []
-                for sq, v in zip(frags, virt):
-                    w = _windows(sq, W, S)
-                    ws += w
-                    wvirt += [v] * len(w)
-                units.append({"id": f"pc_{gi}", "members": members,
-                              "seqs": frags, "windows": ws,
-                              "virtual": wvirt, "cov": 1.0,
-                              "bp": sum(len(by_id[m]) for m in members)})
-        else:
+    elif mode == "precontig":
+        gi = 0
+        st = {}
+        for members, useqs, member_bp in cluster_reads_streamed(
+                inputs, reads2=reads2, read_block=read_block,
+                mask_km=mask_km, mask_min_contain=host_min_contain,
+                mask_k=cluster_k, stats=st,
+                k=cluster_k, min_shared=cluster_min_shared,
+                max_kmer_freq=cluster_max_kmer_freq,
+                max_cluster_reads=cluster_max_reads,
+                min_overlap=min_overlap, assemble=not pool_reads,
+                verbose=verbose):
+            if pool_reads:
+                # cluster defines the pooling group only; each
+                # member read is its own real model input
+                frags = useqs
+                virt = [False] * len(frags)
+            else:
+                # >= pack_below = real pre-contig windows; shorter
+                # leftovers 'N'-packed into <=500 bp virtual frags
+                big = [s for s in useqs if len(s) >= pack_below]
+                frags = big + pack_fragments(
+                    [s for s in useqs if len(s) < pack_below])
+                virt = [False] * len(big) + \
+                    [True] * (len(frags) - len(big))
+            ws, wvirt = [], []
+            for sq, v in zip(frags, virt):
+                w = _windows(sq, W, S)
+                ws += w
+                wvirt += [v] * len(w)
+            units.append({"id": f"pc_{gi}", "members": members,
+                          "seqs": frags, "windows": ws,
+                          "virtual": wvirt, "cov": 1.0,
+                          "bp": member_bp})
+            gi += 1
+        n_raw_records = st["n_raw"]
+        raw_bp = st["raw_bp"]
+        n_host_dropped = st["n_masked"]
+        host_dropped_bp = st["masked_bp"]
+    elif mode == "raw":
+        for ids, seqs in _read_blocks(inputs, reads2, read_block):
+            blk_bp = sum(len(s) for s in seqs)
+            n_raw_records += len(ids)
+            raw_bp += blk_bp
+            if mask_km is not None:
+                ids, seqs, dropped = _host_masked(
+                    ids, seqs, mask_km, k=cluster_k,
+                    min_contain=host_min_contain)
+                n_host_dropped += dropped
+                host_dropped_bp += (blk_bp
+                                    - sum(len(s) for s in seqs))
             for rid, s in zip(ids, seqs):
                 units.append({"id": rid, "members": [rid],
                               "seqs": [s], "windows": [s[:W]],
                               "virtual": [False], "cov": 1.0,
                               "bp": len(s)})
+        if mask_km is not None and verbose:
+            print(f"  host filter: dropped {n_host_dropped:,} "
+                  f"of {n_raw_records:,} reads")
 
     stats = UnitBuildStats(
         mode=mode, n_raw_records=n_raw_records, raw_bp=raw_bp,
@@ -770,6 +1004,7 @@ def run_profile(model_path, inputs, out_prefix: Path,
                 pool_reads: bool = False,
                 host_filter=None,
                 host_min_contain: float = 0.5,
+                read_block: int = 500_000,
                 verbose: bool = True) -> dict:
     """Run profiling; writes precontig/taxonomy/function outputs;
     returns the summary dict."""
@@ -785,7 +1020,7 @@ def run_profile(model_path, inputs, out_prefix: Path,
         cluster_max_reads=cluster_max_reads, min_overlap=min_overlap,
         pack_below=pack_below, pool_reads=pool_reads,
         host_filter=host_filter, host_min_contain=host_min_contain,
-        verbose=verbose)
+        read_block=read_block, verbose=verbose)
     mode = stats.mode
 
     if verbose:

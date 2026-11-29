@@ -21,6 +21,14 @@ strict_pathogen/priority hit (not necessarily FP — truth covers only
 the ~15 Luminex + ~8 traditional targets; genuine co-infections and
 unmeasured pathogens may appear).
 
+Reads are capped at CAP_PAIRS pairs per run before screening. This is
+a RUNTIME knob, not memory: cluster_reads_streamed keeps the k-mer
+index on disk in 64 hash partitions (v1 OOM'd at 14M pairs when it
+was all-in-RAM), clustering is globally exact, so full-depth runs are
+safe but slow (~1h+/run at 15-20M pairs). 3M pairs keeps the kernel
+under ~4h while still ~5x the shallow run. Set CAP_PAIRS = None for
+full depth.
+
 Datasets:
   - daniellecallan/omniphyl-v6-ckpts  (w64_e15_best.pt base model)
 
@@ -88,6 +96,25 @@ def dl(url: str, dest: Path) -> None:
                     f"https://{url}"], check=True)
 
 
+# runtime cap on read pairs per run (memory is handled upstream by
+# --read-block streaming; full depth is just slower). None = no cap.
+CAP_PAIRS = 3_000_000
+
+
+def cap_fastq(src: Path, dest: Path, max_pairs: int | None = CAP_PAIRS
+              ) -> Path:
+    """Keep the first max_pairs records (4-line FASTQ; ENA reads are
+    standard 4-line). Deterministic prefix subsample."""
+    if max_pairs is None:
+        return src
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    subprocess.run(
+        f"zcat {src} | head -n {max_pairs * 4} | gzip -1 > {dest}",
+        shell=True, check=True)
+    return dest
+
+
 def run_screen(fq1: Path, fq2: Path, pref: Path) -> None:
     if Path(str(pref) + ".report.json").exists():
         return
@@ -127,8 +154,10 @@ for t in csv.DictReader(open(TRUTH), delimiter="\t"):
     print(f"== {run} ({t['study_id']}, {t['library_source']}, "
           f"expect {exp} in {exp_tab})", flush=True)
     dl(u1, fq1); dl(u2, fq2)
+    fq1c = cap_fastq(fq1, FQDIR / f"{run}_1.cap.fastq.gz")
+    fq2c = cap_fastq(fq2, FQDIR / f"{run}_2.cap.fastq.gz")
     pref = OUTDIR / run
-    run_screen(fq1, fq2, pref)
+    run_screen(fq1c, fq2c, pref)
 
     hits = read_rows(Path(str(pref) + ".hits.tsv"))
     inds = read_rows(Path(str(pref) + ".indicators.tsv"))
