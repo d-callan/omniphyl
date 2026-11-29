@@ -21,6 +21,13 @@ strict_pathogen/priority hit (not necessarily FP — truth covers only
 the ~15 Luminex + ~8 traditional targets; genuine co-infections and
 unmeasured pathogens may appear).
 
+Cap-sweep arm: the shallow run is also re-screened with the old
+64-read cluster member cap and its (name, status) hit table is
+compared to the default run (CAP_SWEEP_MATCH / CAP_SWEEP_DIFF in
+bench_report). CONFIRMED is decided on distinct_bp + n_loci (k-mer
+breadth, not unit count), so verdicts must not change with cluster
+granularity — this arm is the regression check for that invariant.
+
 Reads are capped at CAP_PAIRS pairs per run before screening. This is
 a RUNTIME knob, not memory: cluster_reads_streamed keeps the k-mer
 index on disk in 64 hash partitions (v1 OOM'd at 14M pairs when it
@@ -34,6 +41,7 @@ Datasets:
 
 Output: /kaggle/working/{bench_report.tsv,bench_report.md,truth.tsv,
         screen/<run>.{hits,indicators,evidence}.tsv,.report.{json,md}}
+        (+ <run>_cap64.* for the cap-sweep arm)
 """
 import csv
 import glob
@@ -115,12 +123,14 @@ def cap_fastq(src: Path, dest: Path, max_pairs: int | None = CAP_PAIRS
     return dest
 
 
-def run_screen(fq1: Path, fq2: Path, pref: Path) -> None:
+def run_screen(fq1: Path, fq2: Path, pref: Path,
+               extra: list[str] | None = None) -> None:
     if Path(str(pref) + ".report.json").exists():
         return
     subprocess.run(
         ["omniphyl", "screen", "--model", MODEL, str(fq1),
-         "--reads2", str(fq2), "--out", str(pref), "--batch-size", "512"],
+         "--reads2", str(fq2), "--out", str(pref), "--batch-size", "512",
+         *(extra or [])],
         check=True)
 
 
@@ -173,10 +183,14 @@ for t in csv.DictReader(open(TRUTH), delimiter="\t"):
     else:
         lvl, nm = match(hits, exp)
         if lvl != "none":
-            st = next(h["status"] for h in hits if h["name"] == nm)
+            hd = next(h for h in hits if h["name"] == nm)
+            st = hd["status"]
             verdict = ("OVERCALL" if exp_tab == "indicators"
                        else f"TP_{st}")
-            detail = f"hits:{nm}({lvl},{st})"
+            detail = (f"hits:{nm}({lvl},{st},"
+                      f"loci={hd.get('n_loci', '?')},"
+                      f"dbp={hd.get('distinct_bp', '?')},"
+                      f"units={hd.get('n_units', '?')})")
         else:
             lvl, nm = match(inds, exp)
             if lvl != "none":
@@ -199,6 +213,34 @@ for t in csv.DictReader(open(TRUTH), delimiter="\t"):
         "n_hits": len(hits), "n_indicators": len(inds),
         "extra_hits": ";".join(extra), "notes": t["notes"]})
     print(f"   -> {verdict} {detail} (alert={alert})", flush=True)
+
+# --- cap-sweep arm ------------------------------------------------
+# Re-run the shallowest run with the old 64-read member cap. Verdicts
+# are decided on distinct k-mer breadth (n_loci / distinct_bp), so the
+# (name, status) hit table must be identical -- any diff means cap
+# granularity can still move a call.
+SWEEP_RUN = "ERR11474975"
+pref_old = OUTDIR / f"{SWEEP_RUN}_cap64"
+run_screen(FQDIR / f"{SWEEP_RUN}_1.cap.fastq.gz",
+           FQDIR / f"{SWEEP_RUN}_2.cap.fastq.gz", pref_old,
+           extra=["--cluster-max-reads", "64"])
+base = {(h["name"], h["status"])
+        for h in read_rows(Path(str(OUTDIR / SWEEP_RUN) + ".hits.tsv"))}
+old = {(h["name"], h["status"])
+       for h in read_rows(Path(str(pref_old) + ".hits.tsv"))}
+sweep_diff = sorted(f"{n}({s})" for n, s in base ^ old)
+report_rows.append({
+    "run_accession": f"{SWEEP_RUN}@cap64", "study_id": "Study_5277",
+    "library_source": "DNA", "expected_taxon": "cap-sweep",
+    "expected_table": "invariance",
+    "verdict": "CAP_SWEEP_DIFF" if sweep_diff else "CAP_SWEEP_MATCH",
+    "detail": ";".join(sweep_diff) or "hit table identical",
+    "alert_level": "", "n_hits": len(old),
+    "n_indicators": "", "extra_hits": "",
+    "notes": f"default n_hits={len(base)} vs cap64 n_hits={len(old)}"})
+print(f"== cap-sweep {SWEEP_RUN}: "
+      f"{'MATCH' if not sweep_diff else 'DIFF ' + str(sweep_diff)}",
+      flush=True)
 
 cols = ["run_accession", "study_id", "library_source", "expected_taxon",
         "expected_table", "verdict", "detail", "alert_level",
