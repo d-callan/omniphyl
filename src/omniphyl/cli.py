@@ -1,4 +1,4 @@
-"""omniphyl CLI — `omniphyl annotate` and `omniphyl profile`."""
+"""omniphyl CLI — `omniphyl annotate`, `profile`, and `screen`."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,9 @@ def _common_model_args(ap):
     ap.add_argument("--flat-prior-tau", type=float, default=None,
                     help="override flat-head prior tau for known-class "
                          "relative abundance; p_ood always uses the "
-                         "checkpoint's training tau")
+                         "checkpoint's training tau. Default: profile "
+                         "uses the checkpoint training tau; screen "
+                         "uses 0.0 (prior-balanced likelihood)")
     ap.add_argument("--conf-tau", type=float, default=0.5,
                     help="minimum path confidence to emit a rank call")
     ap.add_argument("--anc-tau", type=float, default=0.2,
@@ -105,10 +107,8 @@ def _annotate_parser(sub):
     return ap
 
 
-def _profile_parser(sub):
-    ap = sub.add_parser("profile",
-                        help="taxonomic + Pfam profiling of contigs or reads")
-    _common_model_args(ap)
+def _common_unit_args(ap):
+    """Shared input/unit/clustering/host args used by profile + screen."""
     ap.add_argument("inputs", nargs="+", type=Path,
                     help="FASTA/FASTQ files (gz ok)")
     ap.add_argument("--reads2", type=Path, default=None,
@@ -144,18 +144,89 @@ def _profile_parser(sub):
     ap.add_argument("--host-min-contain", type=float, default=0.5,
                     help="k-mer containment fraction at which a unit "
                          "is called host-derived (default 0.5)")
+
+
+def _profile_parser(sub):
+    ap = sub.add_parser("profile",
+                        help="taxonomic + Pfam profiling of contigs or reads")
+    _common_model_args(ap)
+    _common_unit_args(ap)
+    return ap
+
+
+def _screen_parser(sub):
+    ap = sub.add_parser(
+        "screen",
+        help="pathogen & biosecurity screening against a curated panel")
+    _common_model_args(ap)
+    ap.set_defaults(anc_tau=0.25)
+    _common_unit_args(ap)
+    ps = ap.add_argument_group("panel & target selection")
+    ps.add_argument("--panel", default="surveillance",
+                    help="preset {priority,surveillance,human,brc-all} "
+                         "or path to a custom panel TSV "
+                         "(default: surveillance)")
+    ps.add_argument("--targets", default="",
+                    help="comma-separated extra taxon names or NCBI "
+                         "taxids to watch as priority targets (e.g. "
+                         "'Vibrio cholerae,Filoviridae')")
+    ps.add_argument("--include-opportunists", action="store_true",
+                    help="promote opportunist_commensal hits (E. coli, "
+                         "Candida albicans, etc.) into hits.tsv "
+                         "instead of indicators.tsv (use for sterile "
+                         "clinical sites)")
+    th = ap.add_argument_group("detection & specificity thresholds")
+    th.add_argument("--unit-conf-tau", type=float, default=0.65,
+                    help="min path confidence for a unit to support a "
+                         "target (default: 0.65)")
+    th.add_argument("--margin-tau", type=float, default=0.50,
+                    help="min log-odds margin (nats) over runner-up "
+                         "class at target rank (default: 0.50)")
+    th.add_argument("--novel-conf-tau", type=float, default=0.75,
+                    help="min genus/family path confidence for "
+                         "NOVEL_LINEAGE alerts (default: 0.75)")
+    th.add_argument("--ood-tau", type=float, default=0.35,
+                    help="min species p_ood for NOVEL_LINEAGE alerts "
+                         "(default: 0.35)")
+    th.add_argument("--min-confirm-units", type=int, default=3,
+                    help="min independent units for CONFIRMED status "
+                         "(default: 3)")
+    th.add_argument("--min-confirm-bp", type=int, default=450,
+                    help="min supporting bp across units for CONFIRMED "
+                         "status in read modes (default: 450)")
+    th.add_argument("--min-confirm-contig-bp", type=int, default=1500,
+                    help="min bp on a single assembled contig for "
+                         "CONFIRMED status (default: 1500)")
+    th.add_argument("--putative-conf-tau", type=float, default=0.80,
+                    help="min max-unit path confidence to retain a "
+                         "<min-confirm-units trace hit as PUTATIVE "
+                         "(default: 0.80)")
+    th.add_argument("--putative-margin-tau", type=float, default=1.00,
+                    help="min median log-odds margin (nats) for "
+                         "PUTATIVE trace hits (default: 1.00)")
+    th.add_argument("--min-k3-entropy", type=float, default=0.50,
+                    help="min normalized 3-mer Shannon entropy [0,1] "
+                         "for the low-complexity gate (default: 0.50)")
+    th.add_argument("--max-repeat-frac", type=float, default=0.30,
+                    help="max homopolymer/tandem-repeat fraction [0,1] "
+                         "for the low-complexity gate (default: 0.30)")
+    th.add_argument("--max-evidence-seqs", type=int, default=200,
+                    help="cap on sequences written per hit to "
+                         ".evidence.fasta (0 = unlimited, "
+                         "default: 200)")
     return ap
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="omniphyl",
-        description="OmniPhyl inference: annotate + profile")
+        description="OmniPhyl inference: annotate + profile + screen")
     ap.add_argument("--version", action="version",
                     version=f"omniphyl {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     _annotate_parser(sub)
     _profile_parser(sub)
+    _screen_parser(sub)
     args = ap.parse_args(argv)
 
     if args.cmd == "annotate":
@@ -207,6 +278,41 @@ def main(argv=None) -> int:
             domain_threshold=args.domain_threshold,
             host_filter=args.host_filter,
             host_min_contain=args.host_min_contain,
+            verbose=not args.quiet)
+    elif args.cmd == "screen":
+        from .screen import run_screen
+        run_screen(
+            model_path=args.model, inputs=args.inputs,
+            out_prefix=args.out, panel=args.panel,
+            extra_targets=[t for t in args.targets.split(",") if t],
+            include_opportunists=args.include_opportunists,
+            mode=args.mode, reads2=args.reads2,
+            window=args.window, stride=args.stride,
+            batch_size=args.batch_size, device=args.device,
+            flat_prior_tau=args.flat_prior_tau,
+            anc_tau=args.anc_tau,
+            cluster_k=args.cluster_k,
+            cluster_min_shared=args.cluster_min_shared,
+            cluster_max_kmer_freq=args.cluster_max_kmer_freq,
+            cluster_max_reads=args.cluster_max_reads,
+            min_overlap=args.min_overlap,
+            pack_below=args.pack_below,
+            pool_reads=args.pool_reads,
+            host_filter=args.host_filter,
+            host_min_contain=args.host_min_contain,
+            unit_conf_tau=args.unit_conf_tau,
+            margin_tau=args.margin_tau,
+            novel_conf_tau=args.novel_conf_tau,
+            ood_tau=args.ood_tau,
+            min_confirm_units=args.min_confirm_units,
+            min_confirm_bp=args.min_confirm_bp,
+            min_confirm_contig_bp=args.min_confirm_contig_bp,
+            putative_conf_tau=args.putative_conf_tau,
+            putative_margin_tau=args.putative_margin_tau,
+            min_k3_entropy=args.min_k3_entropy,
+            max_repeat_frac=args.max_repeat_frac,
+            max_evidence_seqs=args.max_evidence_seqs,
+            domain_threshold=args.domain_threshold,
             verbose=not args.quiet)
     return 0
 

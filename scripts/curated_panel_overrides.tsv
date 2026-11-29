@@ -1,0 +1,535 @@
+rule_type	match_rank	match_name	taxid	tier	host_group	brc_priority	display_name	lineage_override	source_tag	rationale
+# ==========================================================================
+# EXCLUDE: rows dropped from the BRC catalog before tiering.
+# Exact 11 columns:
+#   0 rule_type | 1 match_rank | 2 match_name | 3 taxid | 4 tier |
+#   5 host_group | 6 brc_priority | 7 display_name | 8 lineage_override |
+#   9 source_tag | 10 rationale
+# ==========================================================================
+exclude	taxonomicGroup	Vertebrata								vertebrate_reference_host
+exclude	genus	Macaca								vertebrate_reference_host
+exclude	genus	Mus								vertebrate_reference_host
+exclude	genus	Rattus								vertebrate_reference_host
+exclude	genus	Cavia								vertebrate_reference_host
+exclude	genus	Myotis								vertebrate_reference_host
+exclude	genus	Gallus								vertebrate_reference_host
+exclude	genus	Canis								vertebrate_reference_host
+exclude	genus	Bos								vertebrate_reference_host
+exclude	species	Human endogenous retrovirus K								endogenous_host_retrovirus
+exclude	genus	Drosophila								model_organism
+exclude	genus	Liposcelis								nonpathogenic_invertebrate
+exclude	genus	Loensia								nonpathogenic_invertebrate
+exclude	genus	Mesopsocus								nonpathogenic_invertebrate
+exclude	genus	Caenorhabditis								model_organism
+exclude	genus	Pristionchus								free_living_nematode
+exclude	genus	Parapristionchus								free_living_nematode
+exclude	genus	Mesorhabditis								free_living_nematode
+exclude	genus	Oscheius								free_living_nematode
+exclude	genus	Panagrellus								free_living_nematode
+exclude	genus	Panagrolaimus								free_living_nematode
+exclude	genus	Acrobeloides								free_living_nematode
+exclude	genus	Allodiplogaster								free_living_nematode
+exclude	genus	Diploscapter								free_living_nematode
+exclude	genus	Plectus								free_living_nematode
+exclude	genus	Rhabditophanes								free_living_nematode
+exclude	genus	Auanema								free_living_nematode
+exclude	genus	Koerneria								free_living_nematode
+exclude	genus	Epsilonema								free_living_nematode
+exclude	genus	Halicephalobus								free_living_nematode
+exclude	genus	Steinernema								entomopathogenic_nematode
+exclude	genus	Heterorhabditis								entomopathogenic_nematode
+exclude	genus	Schmidtea								model_organism
+exclude	genus	Macrostomum								free_living_flatworm
+exclude	genus	Dictyostelium								free_living_amoeba
+exclude	genus	Mastigamoeba								free_living_amoeba
+exclude	genus	Monocercomonoides								free_living_protist
+exclude	genus	Bodo								free_living_protist
+exclude	genus	Gregarina								apicomplexan_nonpathogen
+exclude	genus	Porospora								apicomplexan_nonpathogen
+exclude	genus	Vitrella								free_living_alga
+exclude	genus	Chromera								free_living_alga
+exclude	genus	Amoebophrya								marine_parasitoid
+exclude	genus	Saccharomyces								model_or_food_yeast
+exclude	genus	Schizosaccharomyces								model_organism
+exclude	genus	Kluyveromyces								food_or_model_yeast
+exclude	genus	Hanseniaspora								food_or_model_yeast
+exclude	genus	Saccharomycodes								food_or_model_yeast
+exclude	genus	Debaryomyces								food_or_model_yeast
+exclude	genus	Pichia								food_or_model_yeast
+exclude	genus	Yarrowia								model_or_food_yeast
+exclude	genus	Wickerhamiella								free_living_yeast
+exclude	genus	Petasospora								free_living_yeast
+exclude	genus	Blastobotrys								free_living_yeast
+exclude	genus	Dujonia								free_living_yeast
+exclude	genus	Neurospora								model_organism
+exclude	genus	Podospora								saprotroph
+exclude	genus	Sordaria								saprotroph
+exclude	genus	Pyronema								saprotroph
+exclude	genus	Xylaria								saprotroph
+exclude	genus	Cenococcum								mycorrhizal
+exclude	genus	Rhizophagus								mycorrhizal
+exclude	genus	Arthrobotrys								nematophagous_saprotroph
+exclude	genus	Trichoderma								saprotroph_biocontrol
+exclude	genus	Penicilliopsis								saprotroph
+exclude	species	Penicillium rubens								saprotroph
+exclude	genus	Thermothelomyces								saprotroph
+exclude	genus	Amauroascus								saprotroph
+exclude	genus	Byssoonygena								saprotroph
+exclude	genus	Uncinocarpus								saprotroph
+exclude	genus	Coprinopsis								saprotroph
+exclude	genus	Phanerochaete								wood_decay
+exclude	genus	Phanerodontia								wood_decay
+exclude	genus	Phlebia								wood_decay
+exclude	genus	Phlebiopsis								wood_decay
+exclude	genus	Pleurotus								edible_mushroom
+exclude	genus	Lentinus								edible_mushroom
+exclude	genus	Grifola								edible_mushroom
+exclude	genus	Laetiporus								edible_mushroom
+exclude	genus	Sparassis								edible_mushroom
+exclude	genus	Trametes								wood_decay
+exclude	genus	Trametopsis								wood_decay
+exclude	genus	Pilatotrama								wood_decay
+exclude	genus	Ganoderma								wood_decay
+exclude	genus	Polyporus								wood_decay
+exclude	genus	Fomes								wood_decay
+exclude	genus	Fomitopsis								wood_decay
+exclude	genus	Rhodofomes								wood_decay
+exclude	genus	Irpex								wood_decay
+exclude	genus	Bjerkandera								wood_decay
+exclude	genus	Daedaleopsis								wood_decay
+exclude	genus	Dichomitus								wood_decay
+exclude	genus	Fibroporia								wood_decay
+exclude	genus	Flavodon								wood_decay
+exclude	genus	Gelatoporia								wood_decay
+exclude	genus	Grammothele								wood_decay
+exclude	genus	Hermanssonia								wood_decay
+exclude	genus	Ischnoderma								wood_decay
+exclude	genus	Lignosus								wood_decay
+exclude	genus	Meripilus								wood_decay
+exclude	genus	Obba								wood_decay
+exclude	genus	Panus								wood_decay
+exclude	genus	Porogramme								wood_decay
+exclude	genus	Rhodonia								wood_decay
+exclude	genus	Rickenella								saprotroph
+exclude	genus	Schizophyllum								wood_decay
+exclude	genus	Somion								wood_decay
+exclude	genus	Steccherinum								wood_decay
+exclude	genus	Taiwanofungus								wood_decay
+exclude	genus	Tremella								free_living_yeast
+exclude	genus	Wolfiporia								wood_decay
+exclude	genus	Antrodiella								wood_decay
+exclude	genus	Cryptoporus								wood_decay
+exclude	genus	Cubamyces								saprotroph
+exclude	genus	Kwoniella								free_living_yeast
+exclude	genus	Cystofilobasidium								free_living_yeast
+exclude	genus	Filobasidium								free_living_yeast
+exclude	genus	Kalmanozyma								free_living_yeast
+exclude	genus	Moesziomyces								saprotroph
+exclude	genus	Pseudozyma								saprotroph
+exclude	genus	Phycomyces								saprotroph
+exclude	genus	Neocallimastix								rumen_fungus
+exclude	genus	Caecomyces								rumen_fungus
+exclude	genus	Piromyces								rumen_fungus
+exclude	genus	Allomyces								free_living_chytrid
+exclude	genus	Gonapodya								free_living_chytrid
+exclude	genus	Spizellomyces								free_living_chytrid
+exclude	genus	Chytriomyces								free_living_chytrid
+exclude	genus	Blyttiomyces								free_living_chytrid
+exclude	genus	Entophlyctis								free_living_chytrid
+exclude	genus	Geranomyces								free_living_chytrid
+exclude	genus	Powellomyces								free_living_chytrid
+exclude	genus	Rhizophlyctis								free_living_chytrid
+exclude	genus	Cladochytrium								free_living_chytrid
+exclude	genus	Nowakowskiella								free_living_chytrid
+exclude	genus	Phlyctochytrium								free_living_chytrid
+exclude	genus	Physocladia								free_living_chytrid
+exclude	genus	Gaertneriomyces								free_living_chytrid
+exclude	genus	Globomyces								free_living_chytrid
+exclude	genus	Borealophlyctis								free_living_chytrid
+exclude	genus	Caulochytrium								free_living_chytrid
+exclude	genus	Clydaea								free_living_chytrid
+exclude	genus	Dinochytrium								free_living_chytrid
+exclude	genus	Irineochytrium								free_living_chytrid
+exclude	genus	Kappamyces								free_living_chytrid
+exclude	genus	Lobulomyces								free_living_chytrid
+exclude	genus	Hyaloraphidium								free_living_chytrid
+exclude	genus	Quaeritorhiza								free_living_chytrid
+exclude	genus	Rhizoclosmatium								free_living_chytrid
+exclude	genus	Thoreauomyces								free_living_chytrid
+exclude	species	Chytridiales sp. JEL 0842								free_living_chytrid
+exclude	genus	Leuconostoc								food_fermentation
+exclude	genus	Pediococcus								food_fermentation
+exclude	genus	Lactococcus								food_fermentation
+exclude	genus	Lacticaseibacillus								food_fermentation
+exclude	genus	Lactiplantibacillus								food_fermentation
+exclude	genus	Lactobacillus								food_fermentation
+exclude	genus	Levilactobacillus								food_fermentation
+exclude	genus	Ligilactobacillus								food_fermentation
+exclude	genus	Limosilactobacillus								food_fermentation
+exclude	genus	Companilactobacillus								food_fermentation
+exclude	genus	Schleiferilactobacillus								food_fermentation
+exclude	genus	Fructobacillus								food_fermentation
+exclude	genus	Oenococcus								food_fermentation
+exclude	genus	Weissella								food_fermentation
+exclude	genus	Tetragenococcus								food_fermentation
+exclude	genus	Streptomyces								environmental_soil
+exclude	species	Bacillus subtilis								model_organism
+exclude	genus	Geobacillus								environmental_thermophile
+exclude	genus	Paramesorhizobium								plant_endophyte
+exclude	genus	Brevibacillus								environmental_soil
+exclude	genus	Synechococcus								environmental_cyanobacterium
+exclude	genus	Prochlorococcus								environmental_cyanobacterium
+exclude	genus	Synechocystis								model_organism
+exclude	genus	Nostoc								environmental_cyanobacterium
+exclude	genus	Anabaena								environmental_cyanobacterium
+exclude	genus	Paundivirus								bacteriophage
+exclude	genus	Sextaecvirus								bacteriophage
+# Non-pathogenic arthropod/invertebrate Rickettsia endosymbionts
+exclude	species	Rickettsia endosymbiont of Aspidapion aeneum								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Cantharis rufa								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Cardiosporidium cionae								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Ceutorhynchus obstrictus								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Culicoides newsteadi								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Gonocerus acuteangulatus								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Halotydeus destructor								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Lasioglossum villosulum								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Oedothorax gibbosus								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Orchestes rusci								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Pantilius tunicatus								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Polydrusus tereticollis								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Rhinocyllus conicus								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Seladonia tumulorum								invertebrate_endosymbiont
+exclude	species	Rickettsia endosymbiont of Urophora cardui								invertebrate_endosymbiont
+# Former Ochrobactrum soil/rhizosphere species merged into NCBI Brucella
+# (2020); ubiquitous environmental/water bacteria explicitly exempted from
+# Select Agent rules so they do not trigger false Brucella alerts.
+exclude	species	Brucella ciceri								ochrobactrum_environmental
+exclude	species	Brucella cytisi								ochrobactrum_environmental
+exclude	species	Brucella daejeonensis								ochrobactrum_environmental
+exclude	species	Brucella gallinifaecis								ochrobactrum_environmental
+exclude	species	Brucella grignonensis								ochrobactrum_environmental
+exclude	species	Brucella haematophila								ochrobactrum_environmental
+exclude	species	Brucella lupini								ochrobactrum_environmental
+exclude	species	Brucella oryzae								ochrobactrum_environmental
+exclude	species	Brucella pecoris								ochrobactrum_environmental
+exclude	species	Brucella pituitosa								ochrobactrum_environmental
+exclude	species	Brucella pseudogrignonensis								ochrobactrum_environmental
+exclude	species	Brucella rhizosphaerae								ochrobactrum_environmental
+exclude	species	Brucella thiophenivorans								ochrobactrum_environmental
+exclude	species	Brucella tritici								ochrobactrum_environmental
+# Saprotrophic free-living Leptospira (clade S)
+exclude	species	Leptospira biflexa								free_living_spirochete
+exclude	species	Leptospira meyeri								free_living_spirochete
+exclude	species	Leptospira vanthielii								free_living_spirochete
+exclude	species	Leptospira wolbachii								free_living_spirochete
+exclude	species	Leptospira yanagawae								free_living_spirochete
+# ==========================================================================
+# RECLASSIFY to tier=priority: WHO BPPL 2024 / Select Agents / CDC Cat A&B /
+# EPA waterborne high-consequence. Most-specific rank wins.
+# ==========================================================================
+reclassify	species	Bacillus anthracis		priority	zoonotic		Anthrax		cdc_select_agent	tier1_select_agent
+reclassify	species	Yersinia pestis		priority	zoonotic		Plague		cdc_select_agent	tier1_select_agent
+reclassify	species	Francisella tularensis		priority	zoonotic		Tularemia		cdc_select_agent	tier1_select_agent
+reclassify	species	Burkholderia mallei		priority	zoonotic		Glanders		cdc_select_agent	tier1_select_agent
+reclassify	species	Burkholderia pseudomallei		priority	zoonotic		Melioidosis		who_2024	tier1_select_agent
+# Classical pathogenic Brucella clade (Select Agents & zoonotic brucellosis)
+reclassify	species	Brucella abortus		priority	zoonotic		Brucellosis		cdc_select_agent	select_agent_brucella
+reclassify	species	Brucella melitensis		priority	zoonotic		Brucellosis		cdc_select_agent	select_agent_brucella
+reclassify	species	Brucella suis		priority	zoonotic		Brucellosis		cdc_select_agent	select_agent_brucella
+reclassify	species	Brucella canis		priority	zoonotic		Brucellosis		who_2024	zoonotic_brucella
+reclassify	species	Brucella ceti		priority	zoonotic		Brucellosis		who_2024	zoonotic_brucella
+reclassify	species	Brucella inopinata		priority	zoonotic		Brucellosis		who_2024	zoonotic_brucella
+reclassify	species	Brucella microti		priority	zoonotic		Brucellosis		who_2024	zoonotic_brucella
+reclassify	species	Brucella neotomae		priority	zoonotic		Brucellosis		who_2024	zoonotic_brucella
+reclassify	species	Brucella ovis		ag_aquaculture	vertebrate				woah_ag	ovine_brucellosis
+reclassify	species	Brucella anthropi		opportunist_commensal	human				fecal_indicator	ochrobactrum_anthropi_opportunist
+reclassify	species	Brucella intermedia		opportunist_commensal	human				fecal_indicator	ochrobactrum_intermedium_opportunist
+reclassify	species	Brucella pseudintermedia		opportunist_commensal	human				fecal_indicator	ochrobactrum_opportunist
+reclassify	species	Coxiella burnetii		priority	zoonotic		Q fever		cdc_select_agent	select_agent
+reclassify	species	Rickettsia prowazekii		priority	human		Epidemic typhus		cdc_select_agent	select_agent
+reclassify	species	Vibrio cholerae		priority	human		Cholera		epa_waterborne	waterborne_priority
+reclassify	species	Vibrio parahaemolyticus		priority	human		Vibriosis		epa_waterborne	waterborne_priority
+reclassify	species	Vibrio vulnificus		priority	human		Vibriosis		epa_waterborne	waterborne_priority
+reclassify	species	Salmonella enterica		priority	human		Salmonellosis		who_2024	who_bppl_2024
+reclassify	genus	Shigella		priority	human		Shigellosis		who_2024	who_bppl_2024
+reclassify	species	Clostridium botulinum		priority	human		Botulism		cdc_category_a	tier1_select_agent
+reclassify	species	Corynebacterium diphtheriae		priority	human		Diphtheria		who_2024	who_priority
+reclassify	species	Neisseria meningitidis		priority	human		Meningococcal disease		who_2024	who_bppl_2024
+reclassify	species	Neisseria gonorrhoeae		priority	human		Gonorrhea		who_2024	who_bppl_2024
+reclassify	species	Acinetobacter baumannii		priority	human		Acinetobacter infections		who_2024	who_bppl_2024
+reclassify	species	Pseudomonas aeruginosa		priority	human		Pseudomonas infections		who_2024	who_bppl_2024
+reclassify	species	Legionella pneumophila		priority	human		Legionnaires disease		epa_waterborne	waterborne_priority
+reclassify	genus	Chlamydia		priority	human		Chlamydiosis		who_2024	who_priority
+reclassify	species	Orthopoxvirus variola		priority	human		Variola virus (smallpox)		cdc_category_a	tier1_select_agent
+reclassify	genus	Orthopoxvirus		priority	human		Orthopoxviruses		who_2024	who_priority
+reclassify	species	Lyssavirus rabies		priority	zoonotic		Rabies		who_2024	who_priority
+reclassify	species	Cryptosporidium hominis		priority	human		Cryptosporidiosis		epa_waterborne	waterborne_priority
+reclassify	species	Cryptosporidium parvum		priority	zoonotic		Cryptosporidiosis		epa_waterborne	waterborne_priority
+reclassify	species	Entamoeba histolytica		priority	human		Amoebiasis		who_2024	waterborne_priority
+reclassify	species	Giardia duodenalis		priority	human		Giardiasis		epa_waterborne	waterborne_priority
+reclassify	species	Toxoplasma gondii		priority	zoonotic		Toxoplasmosis		who_2024	who_priority
+reclassify	species	Plasmodium falciparum		priority	human		Malaria		who_2024	who_priority
+reclassify	species	Plasmodium vivax		priority	human		Malaria		who_2024	who_priority
+reclassify	species	Mycobacterium tuberculosis		priority	human		Tuberculosis		who_2024	who_bppl_2024
+reclassify	genus	Leishmania		priority	zoonotic		Leishmaniasis		who_2024	who_priority
+reclassify	genus	Trypanosoma		priority	zoonotic		Trypanosomiasis		who_2024	who_priority
+reclassify	genus	Entamoeba		priority	human		Amoebiasis		who_2024	waterborne_priority
+reclassify	genus	Norovirus		priority	human		Norovirus		epa_waterborne	waterborne_priority
+reclassify	genus	Enterovirus		priority	human		Enteroviruses		epa_waterborne	waterborne_priority
+reclassify	genus	Mastadenovirus		priority	human		Adenoviruses		epa_waterborne	waterborne_priority
+reclassify	genus	Rotavirus		priority	human		Rotavirus		epa_waterborne	waterborne_priority
+reclassify	genus	Hepatovirus		priority	human		Hepatitis A		epa_waterborne	waterborne_priority
+reclassify	genus	Orthohepevirus		priority	zoonotic		Hepatitis E		epa_waterborne	waterborne_priority
+reclassify	genus	Salivirus		priority	human		Salivirus		epa_waterborne	waterborne_priority
+reclassify	genus	Bocaparvovirus		priority	human		Bocavirus		epa_waterborne	waterborne_priority
+reclassify	genus	Sapovirus		priority	human		Sapovirus		epa_waterborne	waterborne_priority
+reclassify	genus	Orientia		priority	zoonotic		Scrub typhus		who_2024	who_priority
+# ==========================================================================
+# RECLASSIFY to tier=opportunist_commensal: ubiquitous human flora / benign
+# virome markers. Routed to indicators.tsv unless --include-opportunists.
+# ==========================================================================
+reclassify	species	Escherichia coli		opportunist_commensal	human				fecal_indicator	gut_commensal_indicator
+reclassify	genus	Klebsiella		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Enterobacter		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Citrobacter		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Proteus		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Morganella		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Providencia		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Serratia		opportunist_commensal	human				fecal_indicator	commensal_opportunist
+reclassify	genus	Enterococcus		opportunist_commensal	human				fecal_indicator	gut_commensal_indicator
+reclassify	genus	Bacteroides		opportunist_commensal	human				fecal_indicator	gut_commensal
+reclassify	genus	Fusobacterium		opportunist_commensal	human				fecal_indicator	oral_gut_commensal
+reclassify	genus	Cutibacterium		opportunist_commensal	human				fecal_indicator	skin_commensal
+reclassify	genus	Staphylococcus		opportunist_commensal	human				fecal_indicator	skin_commensal_opportunist
+reclassify	genus	Finegoldia		opportunist_commensal	human				fecal_indicator	commensal
+reclassify	genus	Gemella		opportunist_commensal	human				fecal_indicator	commensal
+reclassify	genus	Granulicatella		opportunist_commensal	human				fecal_indicator	commensal
+reclassify	genus	Abiotrophia		opportunist_commensal	human				fecal_indicator	commensal
+reclassify	genus	Actinomyces		opportunist_commensal	human				fecal_indicator	oral_commensal
+reclassify	genus	Capnocytophaga		opportunist_commensal	human				fecal_indicator	oral_commensal
+reclassify	genus	Eikenella		opportunist_commensal	human				fecal_indicator	oral_commensal
+reclassify	genus	Moraxella		opportunist_commensal	human				fecal_indicator	commensal
+reclassify	genus	Gardnerella		opportunist_commensal	human				fecal_indicator	mucosal_commensal
+reclassify	species	Neisseria flavescens		opportunist_commensal	human				fecal_indicator	oral_commensal
+reclassify	species	Streptococcus mutans		opportunist_commensal	human				fecal_indicator	oral_commensal
+reclassify	species	Streptococcus agalactiae		opportunist_commensal	human				fecal_indicator	commensal_neonatal_opportunist
+reclassify	species	Candida albicans		opportunist_commensal	human				fecal_indicator	commensal_yeast_opportunist
+reclassify	species	Candida dubliniensis		opportunist_commensal	human				fecal_indicator	commensal_yeast_opportunist
+reclassify	species	Candida tropicalis		opportunist_commensal	human				fecal_indicator	commensal_yeast_opportunist
+reclassify	genus	Nakaseomyces		opportunist_commensal	human				fecal_indicator	commensal_yeast
+reclassify	genus	Clavispora		opportunist_commensal	human				fecal_indicator	commensal_yeast
+reclassify	genus	Meyerozyma		opportunist_commensal	human				fecal_indicator	commensal_yeast
+reclassify	genus	Diutina		opportunist_commensal	human				fecal_indicator	commensal_yeast
+reclassify	genus	Lodderomyces		opportunist_commensal	human				fecal_indicator	commensal_yeast
+reclassify	genus	Malassezia		opportunist_commensal	human				fecal_indicator	skin_yeast
+reclassify	genus	Trichophyton		opportunist_commensal	human				fecal_indicator	dermatophyte
+reclassify	genus	Microsporum		opportunist_commensal	human				fecal_indicator	dermatophyte
+reclassify	genus	Epidermophyton		opportunist_commensal	human				fecal_indicator	dermatophyte
+reclassify	genus	Nannizzia		opportunist_commensal	human				fecal_indicator	dermatophyte
+reclassify	genus	Methanobrevibacter		opportunist_commensal	human				fecal_indicator	gut_methanogen
+reclassify	family	Anelloviridae		opportunist_commensal	human				virome_indicator	benign_human_virome_marker
+reclassify	family	Papillomaviridae		opportunist_commensal	human				virome_indicator	common_human_virome
+reclassify	family	Polyomaviridae		opportunist_commensal	human				virome_indicator	common_human_virome
+reclassify	family	Redondoviridae		opportunist_commensal	human				virome_indicator	benign_respiratory_virome_marker
+reclassify	family	Smacoviridae		opportunist_commensal	human				virome_indicator	fecal_ssdna_virome
+reclassify	family	Pecoviridae		opportunist_commensal	human				virome_indicator	fecal_ssdna_virome
+reclassify	family	Genomoviridae		opportunist_commensal	human				virome_indicator	dietary_fecal_ssdna_virome
+reclassify	family	Picobirnaviridae		opportunist_commensal	human				virome_indicator	fecal_dsrna_virome
+reclassify	genus	Husavirus		opportunist_commensal	human				virome_indicator	fecal_virome
+# ==========================================================================
+# RECLASSIFY to tier=ag_aquaculture: plant, forestry, pollinator, amphibian,
+# aquaculture and non-zoonotic livestock pathogens (WOAH lists).
+# ==========================================================================
+reclassify	genus	Striavirus		ag_aquaculture	aquatic				woah_ag	fish_filovirus
+reclassify	genus	Thamnovirus		ag_aquaculture	aquatic				woah_ag	fish_filovirus
+reclassify	species	Aphthovirus vesiculae		ag_aquaculture	vertebrate		Foot-and-mouth disease virus		woah_ag	woah_livestock_virus
+reclassify	genus	Asfivirus		ag_aquaculture	vertebrate		African swine fever virus		woah_ag	woah_livestock_virus
+reclassify	genus	Lagovirus		ag_aquaculture	vertebrate				woah_ag	rabbit_hemorrhagic_calicivirus
+reclassify	genus	Bavovirus		ag_aquaculture	vertebrate				woah_ag	avian_calicivirus
+reclassify	genus	Nacovirus		ag_aquaculture	vertebrate				woah_ag	avian_calicivirus
+reclassify	genus	Nebovirus		ag_aquaculture	vertebrate				woah_ag	bovine_calicivirus
+reclassify	genus	Minovirus		ag_aquaculture	aquatic				woah_ag	fish_calicivirus
+reclassify	genus	Salovirus		ag_aquaculture	aquatic				woah_ag	salmonid_calicivirus
+reclassify	genus	Nicoomyvirus		ag_aquaculture	plant				woah_ag	oomycete_virus
+reclassify	genus	Iteradensovirus		ag_aquaculture	invertebrate				woah_ag	insect_densovirus
+reclassify	species	Penicillium digitatum		ag_aquaculture	plant				woah_ag	citrus_postharvest_pathogen
+reclassify	species	Penicillium expansum		ag_aquaculture	plant				woah_ag	pome_postharvest_pathogen
+reclassify	species	Paenibacillus alvei		ag_aquaculture	invertebrate				woah_ag	pollinator_foulbrood_associate
+reclassify	genus	Fusarium		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Puccinia		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Melampsora		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Ustilago		ag_aquaculture	plant				woah_ag	smut_fungi
+reclassify	genus	Sporisorium		ag_aquaculture	plant				woah_ag	smut_fungi
+reclassify	genus	Mycosarcoma		ag_aquaculture	plant				woah_ag	smut_fungi
+reclassify	genus	Anthracocystis		ag_aquaculture	plant				woah_ag	smut_fungi
+reclassify	genus	Farysia		ag_aquaculture	plant				woah_ag	smut_fungi
+reclassify	genus	Tranzscheliella		ag_aquaculture	plant				woah_ag	smut_fungi
+reclassify	genus	Uromyces		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Austropuccinia		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Hemileia		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Phakopsora		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Cronartium		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Endocronartium		ag_aquaculture	plant				woah_ag	rust_fungi
+reclassify	genus	Armillaria		ag_aquaculture	plant				woah_ag	root_rot
+reclassify	genus	Zymoseptoria		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Pyricularia		ag_aquaculture	plant				woah_ag	rice_blast_complex
+reclassify	genus	Magnaporthiopsis		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Gaeumannomyces		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Colletotrichum		ag_aquaculture	plant				woah_ag	anthracnose
+reclassify	genus	Botrytis		ag_aquaculture	plant				woah_ag	gray_mold
+reclassify	genus	Sclerotinia		ag_aquaculture	plant				woah_ag	white_mold
+reclassify	genus	Verticillium		ag_aquaculture	plant				woah_ag	wilt_pathogen
+reclassify	genus	Alternaria		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Venturia		ag_aquaculture	plant				woah_ag	scab_pathogen
+reclassify	genus	Ophiostoma		ag_aquaculture	plant				woah_ag	vascular_wilt
+reclassify	genus	Harringtonia		ag_aquaculture	plant				woah_ag	laurel_wilt
+reclassify	genus	Cryphonectria		ag_aquaculture	plant				woah_ag	chestnut_blight
+reclassify	genus	Claviceps		ag_aquaculture	plant				woah_ag	ergot
+reclassify	genus	Epichloe		ag_aquaculture	plant				woah_ag	grass_endophyte
+reclassify	genus	Blumeria		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Erysiphe		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Podosphaera		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Golovinomyces		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Oidium		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Phyllactinia		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Pleochaeta		ag_aquaculture	plant				woah_ag	powdery_mildew
+reclassify	genus	Parastagonospora		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Plenodomus		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Pseudocercospora		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Macrophomina		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Monilinia		ag_aquaculture	plant				woah_ag	brown_rot
+reclassify	genus	Taphrina		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Synchytrium		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Plasmodiophora		ag_aquaculture	plant				woah_ag	clubroot
+reclassify	genus	Polymyxa		ag_aquaculture	plant				woah_ag	root_parasite
+reclassify	genus	Beauveria		ag_aquaculture	invertebrate				woah_ag	entomopathogen
+reclassify	genus	Metarhizium		ag_aquaculture	invertebrate				woah_ag	entomopathogen
+reclassify	genus	Cordyceps		ag_aquaculture	invertebrate				woah_ag	entomopathogen
+reclassify	genus	Ophiocordyceps		ag_aquaculture	invertebrate				woah_ag	entomopathogen
+reclassify	genus	Ascosphaera		ag_aquaculture	invertebrate				woah_ag	bee_chalkbrood
+reclassify	genus	Pseudogymnoascus		ag_aquaculture	vertebrate				woah_ag	bat_white_nose
+reclassify	genus	Phytophthora		ag_aquaculture	plant				woah_ag	oomycete_plant_pathogen
+reclassify	genus	Pythium		ag_aquaculture	plant				woah_ag	oomycete_plant_pathogen
+reclassify	genus	Globisporangium		ag_aquaculture	plant				woah_ag	oomycete_plant_pathogen
+reclassify	genus	Phytopythium		ag_aquaculture	plant				woah_ag	oomycete_plant_pathogen
+reclassify	genus	Peronospora		ag_aquaculture	plant				woah_ag	downy_mildew
+reclassify	genus	Hyaloperonospora		ag_aquaculture	plant				woah_ag	downy_mildew
+reclassify	genus	Bremia		ag_aquaculture	plant				woah_ag	downy_mildew
+reclassify	genus	Saprolegnia		ag_aquaculture	aquatic				woah_ag	aquaculture_oomycete
+reclassify	genus	Aphanomyces		ag_aquaculture	aquatic				woah_ag	aquaculture_oomycete
+reclassify	genus	Meloidogyne		ag_aquaculture	plant				woah_ag	root_knot_nematode
+reclassify	genus	Globodera		ag_aquaculture	plant				woah_ag	cyst_nematode
+reclassify	genus	Heterodera		ag_aquaculture	plant				woah_ag	cyst_nematode
+reclassify	genus	Ditylenchus		ag_aquaculture	plant				woah_ag	stem_nematode
+reclassify	genus	Bursaphelenchus		ag_aquaculture	plant				woah_ag	pine_wilt_nematode
+reclassify	genus	Aphelenchoides		ag_aquaculture	plant				woah_ag	foliar_nematode
+reclassify	genus	Batrachochytrium		ag_aquaculture	aquatic				woah_ag	amphibian_chytrid
+reclassify	genus	Perkinsus		ag_aquaculture	aquatic				woah_ag	mollusk_parasite
+reclassify	genus	Kudoa		ag_aquaculture	aquatic				woah_ag	fish_myxozoan
+reclassify	genus	Gyrodactylus		ag_aquaculture	aquatic				woah_ag	fish_parasite
+reclassify	genus	Protopolystoma		ag_aquaculture	aquatic				woah_ag	amphibian_parasite
+reclassify	genus	Ichthyophonus		ag_aquaculture	aquatic				woah_ag	fish_parasite
+reclassify	genus	Paramoeba		ag_aquaculture	aquatic				woah_ag	marine_amoeba
+reclassify	genus	Spraguea		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Nucleospora		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Enterospora		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Ecytonucleospora		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Hepatospora		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Astathelohania		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Pseudoloma		ag_aquaculture	aquatic				woah_ag	fish_microsporidian
+reclassify	genus	Photobacterium		ag_aquaculture	aquatic				woah_ag	marine_fish_pathogen
+reclassify	genus	Nosema		ag_aquaculture	invertebrate				woah_ag	pollinator_microsporidian
+reclassify	genus	Vairimorpha		ag_aquaculture	invertebrate				woah_ag	pollinator_microsporidian
+reclassify	genus	Nematocida		ag_aquaculture	invertebrate				woah_ag	nematode_microsporidian
+reclassify	genus	Ordospora		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Pancytospora		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Hamiltosporidium		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Dictyocoela		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Edhazardia		ag_aquaculture	invertebrate				woah_ag	mosquito_microsporidian
+reclassify	genus	Vavraia		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Tubulinosema		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Antonospora		ag_aquaculture	invertebrate				woah_ag	bee_microsporidian
+reclassify	genus	Cucumispora		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Mitosporidium		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Enteropsectra		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Amphiamblys		ag_aquaculture	invertebrate				woah_ag	invertebrate_microsporidian
+reclassify	genus	Leptomonas		ag_aquaculture	invertebrate				woah_ag	insect_trypanosomatid
+reclassify	genus	Crithidia		ag_aquaculture	invertebrate				woah_ag	insect_trypanosomatid
+reclassify	genus	Blastocrithidia		ag_aquaculture	invertebrate				woah_ag	insect_trypanosomatid
+reclassify	genus	Blechomonas		ag_aquaculture	invertebrate				woah_ag	insect_trypanosomatid
+reclassify	genus	Angomonas		ag_aquaculture	invertebrate				woah_ag	insect_trypanosomatid
+reclassify	genus	Paratrypanosoma		ag_aquaculture	invertebrate				woah_ag	insect_trypanosomatid
+reclassify	genus	Endotrypanum		ag_aquaculture	vertebrate				woah_ag	sloth_trypanosomatid
+reclassify	genus	Porcisia		ag_aquaculture	vertebrate				woah_ag	porcine_trypanosomatid
+reclassify	genus	Eimeria		ag_aquaculture	vertebrate				woah_ag	poultry_coccidia
+reclassify	genus	Theileria		ag_aquaculture	vertebrate				woah_ag	livestock_piroplasm
+reclassify	genus	Cytauxzoon		ag_aquaculture	vertebrate				woah_ag	feline_piroplasm
+reclassify	genus	Haemoproteus		ag_aquaculture	vertebrate				woah_ag	avian_haemosporidian
+reclassify	genus	Hepatocystis		ag_aquaculture	vertebrate				woah_ag	mammalian_haemosporidian
+reclassify	species	Sarcocystis neurona		ag_aquaculture	vertebrate				woah_ag	equine_apicomplexan
+reclassify	genus	Histomonas		ag_aquaculture	vertebrate				woah_ag	poultry_protozoan
+reclassify	genus	Tritrichomonas		ag_aquaculture	vertebrate				woah_ag	veterinary_protozoan
+reclassify	genus	Besnoitia		ag_aquaculture	vertebrate				woah_ag	veterinary_apicomplexan
+reclassify	genus	Neospora		ag_aquaculture	vertebrate				woah_ag	veterinary_apicomplexan
+reclassify	genus	Hammondia		ag_aquaculture	vertebrate				woah_ag	veterinary_apicomplexan
+reclassify	genus	Babesia		strict_pathogen	zoonotic				who_2024	zoonotic_piroplasm
+reclassify	genus	Haemonchus		ag_aquaculture	vertebrate				woah_ag	ruminant_nematode
+reclassify	genus	Teladorsagia		ag_aquaculture	vertebrate				woah_ag	ruminant_nematode
+reclassify	genus	Dictyocaulus		ag_aquaculture	vertebrate				woah_ag	ruminant_lungworm
+reclassify	genus	Parelaphostrongylus		ag_aquaculture	vertebrate				woah_ag	cervid_nematode
+reclassify	genus	Cylicocyclus		ag_aquaculture	vertebrate				woah_ag	equine_strongyle
+reclassify	genus	Cylicostephanus		ag_aquaculture	vertebrate				woah_ag	equine_strongyle
+reclassify	genus	Strongylus		ag_aquaculture	vertebrate				woah_ag	equine_strongyle
+reclassify	genus	Parascaris		ag_aquaculture	vertebrate				woah_ag	equine_ascarid
+reclassify	genus	Elaeophora		ag_aquaculture	vertebrate				woah_ag	ungulate_filaria
+reclassify	genus	Litomosoides		ag_aquaculture	vertebrate				woah_ag	rodent_filaria
+reclassify	genus	Heligmosomoides		ag_aquaculture	vertebrate				woah_ag	rodent_nematode
+reclassify	genus	Nippostrongylus		ag_aquaculture	vertebrate				woah_ag	rodent_nematode
+reclassify	genus	Schistocephalus		ag_aquaculture	aquatic				woah_ag	fish_cestode
+reclassify	genus	Atriophallophorus		ag_aquaculture	aquatic				woah_ag	snail_trematode
+reclassify	genus	Bradynema		ag_aquaculture	invertebrate				woah_ag	insect_nematode
+reclassify	genus	Romanomermis		ag_aquaculture	invertebrate				woah_ag	mosquito_mermithid
+reclassify	genus	Bordetella		strict_pathogen	human				who_2024	pertussis_and_bordetellosis
+reclassify	genus	Erwinia		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Ralstonia		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Xanthomonas		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	species	Pseudomonas syringae		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Dickeya		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Pectobacterium		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Agrobacterium		ag_aquaculture	plant				woah_ag	crown_gall
+reclassify	genus	Xylella		ag_aquaculture	plant				woah_ag	plant_pathogen
+reclassify	genus	Candidatus Liberibacter		ag_aquaculture	plant				woah_ag	citrus_greening
+reclassify	genus	Candidatus Phytoplasma		ag_aquaculture	plant				woah_ag	phytoplasma
+reclassify	genus	Spiroplasma		ag_aquaculture	invertebrate				woah_ag	insect_plant_mollicute
+reclassify	genus	Wolbachia		ag_aquaculture	invertebrate				woah_ag	insect_endosymbiont
+reclassify	genus	Hamiltonella		ag_aquaculture	invertebrate				woah_ag	insect_endosymbiont
+reclassify	genus	Buchnera		ag_aquaculture	invertebrate				woah_ag	aphid_endosymbiont
+reclassify	genus	Blochmannia		ag_aquaculture	invertebrate				woah_ag	insect_endosymbiont
+reclassify	genus	Candidatus Blochmannia		ag_aquaculture	invertebrate				woah_ag	insect_endosymbiont
+reclassify	genus	Anaplasma		strict_pathogen	zoonotic				who_2024	tickborne_anaplasmosis
+reclassify	genus	Ehrlichia		strict_pathogen	zoonotic				who_2024	tickborne_ehrlichiosis
+reclassify	genus	Mycoplasma		ag_aquaculture	vertebrate				woah_ag	veterinary_mollicute
+reclassify	genus	Aeromonas		ag_aquaculture	aquatic				woah_ag	fish_pathogen
+reclassify	genus	Edwardsiella		ag_aquaculture	aquatic				woah_ag	fish_pathogen
+reclassify	genus	Flavobacterium		ag_aquaculture	aquatic				woah_ag	fish_pathogen
+reclassify	species	Streptococcus iniae		ag_aquaculture	aquatic				woah_ag	fish_pathogen
+# ==========================================================================
+# RECLASSIFY to tier=vector: Arthropoda vectors + snail intermediate hosts.
+# ==========================================================================
+reclassify	taxonomicGroup	Arthropoda		vector	vector				vector_catalog	arthropod_disease_vector
+reclassify	genus	Biomphalaria		vector	vector				vector_catalog	schistosome_snail_intermediate_host
+# ==========================================================================
+# ADD: authoritative surveillance targets absent from organisms.json.
+# lineage_override = domain;phylum;class;order;family;genus;species (7 fields)
+# ==========================================================================
+add	species	Pepper mild mottle virus	163184	opportunist_commensal	plant			Viruses;Kitrinoviricota;Alsuviricetes;Martellivirales;Virgaviridae;Tobamovirus;Pepper mild mottle virus	wastewater_control	plant_tobamovirus_wastewater_fecal_load_control
+add	species	Carjivirus communis	2010967	opportunist_commensal	human			Viruses;Uroviricota;Caudoviricetes;Crassvirales;Steigviridae;Carjivirus;Carjivirus communis	wastewater_control	crAssphage_human_gut_fecal_load_control
+add	genus	Brucella	234	priority	zoonotic		Brucellosis	Bacteria;Pseudomonadota;Alphaproteobacteria;Hyphomicrobiales;Brucellaceae;Brucella;	cdc_select_agent	genus_watch_for_brucella_complex
+add	genus	Norovirus	142786	priority	human		Norovirus	Viruses;Pisuviricota;Pisoniviricetes;Picornavirales;Caliciviridae;Norovirus;	epa_waterborne	genus_watch_for_human_noroviruses
+add	genus	Enterovirus	12059	priority	human		Enteroviruses	Viruses;Pisuviricota;Pisoniviricetes;Picornavirales;Picornaviridae;Enterovirus;	epa_waterborne	genus_watch_for_enteroviruses
+add	genus	Mastadenovirus	10509	priority	human		Adenoviruses	Viruses;Preplasmiviricota;Pharingeaviricetes;Rowavirales;Adenoviridae;Mastadenovirus;	epa_waterborne	genus_watch_for_human_adenoviruses
+add	genus	Rotavirus	10912	priority	human		Rotavirus	Viruses;Duplornaviricota;Resentoviricetes;Reovirales;Sedoreoviridae;Rotavirus;	epa_waterborne	genus_watch_for_rotaviruses
+add	genus	Orthopoxvirus	10242	priority	human		Orthopoxviruses	Viruses;Nucleocytoviricota;Pokkesviricetes;Chitovirales;Poxviridae;Orthopoxvirus;	who_2024	genus_watch_for_orthopoxviruses
+add	genus	Giardia	5740	priority	human		Giardiasis	Eukaryota;Fornicata;;Diplomonadida;Hexamitidae;Giardia;	epa_waterborne	genus_watch_for_giardia_spp
+add	species	Giardia intestinalis	184922	priority	human		Giardiasis	Eukaryota;Fornicata;;Diplomonadida;Hexamitidae;Giardia;Giardia intestinalis	epa_waterborne	giardia_duodenalis_ncbi_synonym
+add	species	Variola virus	10255	priority	human		Variola virus (smallpox)	Viruses;Nucleocytoviricota;Pokkesviricetes;Chitovirales;Poxviridae;Orthopoxvirus;Variola virus	cdc_category_a	legacy_ncbi_synonym_of_orthopoxvirus_variola

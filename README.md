@@ -40,6 +40,11 @@ No index build, no curated panel; same model works across clades. This
 is the substrate we expect community-level applications (below) to be
 built on.
 
+`omniphyl screen` runs pathogen & biosecurity screening: the same
+unit inference and forward pass as `profile`, but scored against a
+curated pathogen panel rather than producing a MAP abundance
+estimate — see [Pathogen screening](#pathogen-screening).
+
 ## Inference quickstart
 
 ```bash
@@ -52,11 +57,61 @@ omniphyl annotate --model w64_e15_best.pt --refiner refiner.pt \
 # taxonomy profile of contigs or reads
 omniphyl profile --model w64_e15_best.pt reads_R1.fastq \
     --reads2 reads_R2.fastq --out prof/sample
+
+# pathogen & biosecurity screening (contigs or reads)
+omniphyl screen --model w64_e15_best.pt reads_R1.fastq \
+    --reads2 reads_R2.fastq --out screen/sample \
+    --host-filter GRCh38.fa
+# -> screen/sample.{hits.tsv,indicators.tsv,evidence.tsv,
+#    evidence.fasta,evidence.pep.fasta,report.json,report.md}
 ```
 
 `run_annotate()` / `run_profile()` in `src/omniphyl/` expose the same
 pipeline programmatically. A `res.pkl` Stage-1 cache can be dumped
 (`OMNIPHYL_DUMP_RES=1`) to re-decode later without re-running the model.
+
+## Pathogen screening
+
+`omniphyl screen` answers "does this sample contain evidence of a
+human/agricultural pathogen, which one(s), and how confident is the
+model?" It reuses `profile`'s unit construction (contigs, k-mer
+read clusters, pre-contig unitigs) and Stage-1 inference, then scores
+each unit against a curated panel — not a relative-abundance estimate.
+
+- **Panel.** `src/omniphyl/data/pathogen_panel.tsv` — 1,714 provenance-
+  tracked entries built from the BRC Analytics organism catalog plus
+  WHO/CDC/WOAH-sourced overrides (`scripts/build_pathogen_panel.py`,
+  `scripts/curated_panel_overrides.tsv`; checksums + tier counts in
+  `pathogen_panel.meta.json`). Presets: `priority` (BRC-priority
+  pathogens only), `human`, `surveillance` (default; + ag/aquaculture
+  and opportunist/commensal), `brc-all`. `--panel custom.tsv` and
+  `--targets 'Vibrio cholerae,Filoviridae'` extend it ad hoc.
+- **Prior-balanced scoring.** Defaults to `flat_prior_tau = 0.0`
+  (likelihood ratios across known classes instead of the training
+  prior, which would suppress rare taxa with a single RefSeq
+  assembly). A confident call to a *non-panel* sibling species blocks
+  rollup to a watched pathogen clade; near-tied congeneric pathogen
+  pairs report as `GENUS_COMPLEX` rather than a forced split call.
+- **Out-of-vocab sensitivity.** Divergent/out-of-vocabulary relatives
+  of watched clades (a Filoviridae absent from the species head) are
+  surfaced as `NOVEL_LINEAGE` alerts — confident genus/family call +
+  elevated species OOD — instead of being buried as unclassified rows.
+- **Hit grading.** `CONFIRMED` requires multiple independent units /
+  enough supporting bp (a conserved 16S pileup counts as one unit);
+  trace signals below that stay `PUTATIVE`. Low-complexity units are
+  filtered by k-mer entropy + repeat fraction; host reads are dropped
+  by `--host-filter` k-mer containment before scoring.
+- **Outputs.** `.hits.tsv` (graded detections), `.indicators.tsv`
+  (opportunist/commensal presence unless `--include-opportunists`),
+  `.evidence.tsv` + `.evidence.fasta` + `.evidence.pep.fasta`
+  (supporting units and their translated proteins), `.report.json` /
+  `.report.md`.
+
+**Validation status:** the pipeline, panel curation, and scoring rules
+are covered by the unit/integration test suite
+(`tests/test_screen.py`); detection sensitivity on real metagenomic
+or clinical samples has not yet been benchmarked — treat hit calls as
+confidence-ranked screening evidence, not validated diagnostics.
 
 ## Training
 
@@ -81,12 +136,6 @@ Inference modes and applications on the same twin-model stack — see
 first group is planned engineering on proven machinery; the second is
 applications we are actively exploring but have not yet benchmarked.
 
-- **`omniphyl screen` — pathogen screening.** A dedicated script
-  answering "how confident is the model that this sample contains
-  evidence of a human pathogen, and which one(s)?" — the pooled
-  per-rank confidence + OOD machinery is already built for exactly
-  this; what remains is the pathogen panel definition, a calibrated
-  aggregation over contigs, and thresholds.
 - **Functional annotation.** The domain head already reports
   top-domain counts in the report; the next step is per-gene
   functional calls (Pfam domain assignments, COG-category labels)
@@ -126,6 +175,7 @@ for next, but they are untested — treat as directions, not claims.
 - `docs/omniphyl-design.md` — architecture, PFCGR channels, heads.
 - `docs/neural-refiner-plan.md` — Stage-2 refiner design.
 - `docs/annotation-cascade.md` — fuzzy candidacy -> exact calls.
+- `docs/screen-plan.md` — pathogen screening design + panel provenance.
 - `docs/use-cases.md` — downstream applications catalog.
 - `docs/remote-runs.md` — Kaggle/Colab/laptop runs.
 

@@ -1,0 +1,76 @@
+{
+  "excluded_summary": {
+    "apicomplexan_nonpathogen": 3,
+    "bacteriophage": 2,
+    "edible_mushroom": 8,
+    "endogenous_host_retrovirus": 1,
+    "entomopathogenic_nematode": 7,
+    "environmental_soil": 1,
+    "environmental_thermophile": 1,
+    "food_fermentation": 6,
+    "food_or_model_yeast": 8,
+    "free_living_alga": 2,
+    "free_living_amoeba": 3,
+    "free_living_chytrid": 33,
+    "free_living_flatworm": 1,
+    "free_living_nematode": 19,
+    "free_living_protist": 2,
+    "free_living_spirochete": 5,
+    "free_living_yeast": 12,
+    "invertebrate_endosymbiont": 15,
+    "marine_parasitoid": 2,
+    "model_or_food_yeast": 3,
+    "model_organism": 28,
+    "mycorrhizal": 2,
+    "nematophagous_saprotroph": 1,
+    "nonpathogenic_invertebrate": 4,
+    "ochrobactrum_environmental": 14,
+    "plant_endophyte": 1,
+    "rumen_fungus": 4,
+    "saprotroph": 22,
+    "saprotroph_biocontrol": 3,
+    "vertebrate_reference_host": 9,
+    "wood_decay": 61
+  },
+  "panel_rows": 1714,
+  "panel_sha256": "47312c6e68e7b8213a32b8583c396081ed2e29221d33b40f342ce9ed85618a25",
+  "schema_version": "1.0",
+  "sources": {
+    "brc_organisms": {
+      "path": "/home/danielle/Documents/brc-analytics/brc-analytics/catalog/output/organisms.json",
+      "records": 1974,
+      "sha256": "93bf428fde6ee04f5b879bf8bb29451e50fe7ddafeefbd240c1bf10c8377511e"
+    },
+    "brc_outbreak_map": {
+      "path": "/home/danielle/Documents/brc-analytics/brc-analytics/catalog/build/intermediate/outbreak-taxonomy-mapping.tsv",
+      "sha256": "2c0c151afc07a92a8cbd93c57652270d554781257f5246c1e6e5f4de953a3ca5"
+    },
+    "brc_outbreaks": {
+      "path": "/home/danielle/Documents/brc-analytics/brc-analytics/catalog/output/outbreaks.json",
+      "records": 24,
+      "sha256": "f14283a99d5a93f956b2902e31991e3ddc1f95f48d706669b03481c04f0d7400"
+    },
+    "curated_overrides": {
+      "path": "/home/danielle/Documents/veg/omniphyl/scripts/curated_panel_overrides.tsv",
+      "rules": 502,
+      "sha256": "c1666ae419c02cefea1d5415a2620b3cf150a577684f872a366262d53b170f8d"
+    }
+  },
+  "tier_counts": {
+    "ag_aquaculture": 511,
+    "opportunist_commensal": 237,
+    "priority": 339,
+    "strict_pathogen": 534,
+    "vector": 93
+  },
+  "tier_rank_counts": {
+    "ag_aquaculture|species": 511,
+    "opportunist_commensal|species": 237,
+    "priority|family": 10,
+    "priority|genus": 8,
+    "priority|order": 1,
+    "priority|species": 320,
+    "strict_pathogen|species": 534,
+    "vector|species": 93
+  }
+}

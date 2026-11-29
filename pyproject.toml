@@ -18,3 +18,6 @@ omniphyl = "omniphyl.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+omniphyl = ["data/*.tsv", "data/*.json"]

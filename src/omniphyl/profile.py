@@ -22,6 +22,8 @@ from __future__ import annotations
 import heapq
 import json
 from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -386,55 +388,106 @@ def _host_masked(ids, seqs, host_km: set, k: int = 21,
             len(ids) - len(keep_i))
 
 
-def run_profile(model_path, inputs, out_prefix: Path,
-                mode: str = "auto", reads2=None,
+# ---------------------------------- shared unit-inference pipeline ----
+# The primitives below are the inference core shared by `profile` and
+# `screen`: resolve the input mode, build units (contigs / read clusters
+# / raw reads, optionally host-masked), stream chunked predictions
+# through per-unit pooled accumulators, and summarize per-unit function.
+
+
+@dataclass
+class UnitBuildStats:
+    """Bookkeeping from input sequence loading, host filtering, and
+    clustering."""
+    mode: str                    # resolved: "contig" | "precontig" | "raw"
+    n_raw_records: int           # input contigs or reads/pairs pre-mask
+    raw_bp: int                  # total bases before host masking
+    n_host_dropped: int          # contigs or reads dropped by host sketch
+    host_dropped_bp: int         # bases dropped by host sketch
+    n_units: int                 # emitted units
+    n_windows: int               # total model windows across all units
+    retained_reads: int          # sum(len(u["members"]) for u in units)
+    retained_bp: int             # sum(u["bp"] for u in units)
+
+
+@dataclass
+class UnitInference:
+    """Pooled Stage-1 predictions for a single completed unit."""
+    unit_id: str
+    members: list[str]
+    seqs: list[str]              # assembled unitigs / packed frags / contig
+    n_windows: int
+    bp: int
+    cov: float
+    pooled_logp: dict            # rank -> float32 [1, C_r], log-softmaxed
+    p_ood: dict                  # rank -> mean window p_ood in [0, 1]
+    coding_prob: float           # mean window coding_frac in [0, 1]
+    active_frame_mean: np.ndarray | None   # float32 [8] mean frame post.
+    domains_mean: np.ndarray | None        # float32 [K] mean domain sigm.
+
+
+def resolve_input_mode(inputs, mode: str = "auto") -> str:
+    """Resolve "auto" to "contig" or "precontig" by scanning up to 200
+    records of the first input (any sequence < 800 bp -> precontig)."""
+    if mode != "auto":
+        return mode
+    mode = "contig"
+    n_sample = 0
+    for _i, s, _c in iter_sequences(Path(str(inputs[0]))):
+        n_sample += 1
+        if len(s) < 800:
+            mode = "precontig"
+        if n_sample >= 200:
+            break
+    return mode
+
+
+def build_units(inputs, mode: str = "auto", reads2=None,
                 window: int = 500, stride: int = 250,
-                batch_size: int = 256, device: str = "auto",
-                flat_prior_tau: float | None = None,
-                conf_tau: float = 0.5, anc_tau: float = 0.2,
                 cluster_k: int = 21, cluster_min_shared: int = 2,
                 cluster_max_kmer_freq: float = 0.10,
                 cluster_max_reads: int = 64,
                 min_overlap: int = 30,
                 pack_below: int = 300,
-                domain_threshold: float = 0.5,
                 pool_reads: bool = False,
                 host_filter=None,
                 host_min_contain: float = 0.5,
-                verbose: bool = True) -> dict:
-    """Run profiling; writes precontig/taxonomy/function outputs;
-    returns the summary dict."""
-    out_prefix = Path(out_prefix)
-    pred = OmniPhylPredictor(model_path, device=device,
-                             flat_prior_tau=flat_prior_tau,
-                             verbose=verbose)
+                extra_mask_kmers: set | None = None,
+                verbose: bool = True) -> tuple:
+    """Load input sequences -> (units, UnitBuildStats).
+
+    A unit is the pooled-evidence atom both `profile` and `screen`
+    reason about: one assembly contig, one read cluster (with its
+    assembled unitigs / packed virtual fragments), or one raw read.
+    Each unit dict carries: id, members (input record ids), seqs,
+    windows, virtual (window was 'N'-packed), cov, bp.
+    """
     W, S = int(window), int(stride)
+    mode = resolve_input_mode(inputs, mode)
 
-    # resolve mode
-    if mode == "auto":
-        mode = "contig"
-        n_sample = 0
-        for _i, s, _c in iter_sequences(Path(str(inputs[0]))):
-            n_sample += 1
-            if len(s) < 800:
-                mode = "precontig"
-            if n_sample >= 200:
-                break
-
-    host_km = None
+    mask_km = None
+    host_paths = []
     if host_filter is not None:
-        host_km = _host_sketch(host_filter)
+        host_paths = ([host_filter]
+                      if isinstance(host_filter, (str, Path))
+                      else list(host_filter))
+    if host_paths or extra_mask_kmers:
+        mask_km = set(extra_mask_kmers or set())
+        for hp in host_paths:
+            mask_km |= _host_sketch(hp)
         if verbose:
-            print(f"  host sketch: {len(host_km):,} distinct kmers "
-                  f"from {host_filter}")
+            print(f"  mask sketch: {len(mask_km):,} distinct kmers "
+                  + (f"({len(host_paths)} host refs)" if host_paths
+                     else "(extra mask only)"))
 
-    # units: id, member read ids, emitted seqs, windows split into
-    # real vs 'N'-joined virtual (encoded with zeroed pos channels)
     units: list[dict] = []
-    n_host_dropped = 0
+    n_raw_records = raw_bp = 0
+    n_host_dropped = host_dropped_bp = 0
     if mode == "contig":
         for path in inputs:
             for cid, seq, cov in iter_sequences(Path(path)):
+                n_raw_records += 1
+                raw_bp += len(seq)
                 ws = [w for w in _windows(seq, W, S)
                       if sum(1 for b in w if b.upper() not in "ACGT")
                       <= 0.5 * len(w)]
@@ -442,13 +495,16 @@ def run_profile(model_path, inputs, out_prefix: Path,
                               "seqs": [seq], "windows": ws,
                               "virtual": [False] * len(ws),
                               "cov": float(cov), "bp": len(seq)})
-        if host_km is not None:
+        if mask_km is not None:
             ids = [u["id"] for u in units]
             seqs = [u["seqs"][0] for u in units]
             ids_k, seqs_k, n_host_dropped = _host_masked(
-                ids, seqs, host_km, k=cluster_k,
+                ids, seqs, mask_km, k=cluster_k,
                 min_contain=host_min_contain)
             keep = set(ids_k)
+            dropped_bp = sum(u["bp"] for u in units
+                             if u["id"] not in keep)
+            host_dropped_bp = dropped_bp
             units = [u for u in units if u["id"] in keep]
     elif mode in ("precontig", "raw"):
         ids, seqs = [], []
@@ -462,13 +518,17 @@ def run_profile(model_path, inputs, out_prefix: Path,
                 for rid, s, _c in iter_sequences(Path(path)):
                     ids.append(rid)
                     seqs.append(s)
-        if host_km is not None:
+        n_raw_records = len(ids)
+        raw_bp = sum(len(s) for s in seqs)
+        if mask_km is not None:
+            pre_n = len(ids)
             ids, seqs, n_host_dropped = _host_masked(
-                ids, seqs, host_km, k=cluster_k,
+                ids, seqs, mask_km, k=cluster_k,
                 min_contain=host_min_contain)
+            host_dropped_bp = raw_bp - sum(len(s) for s in seqs)
             if verbose:
                 print(f"  host filter: dropped {n_host_dropped:,} "
-                      f"of {len(ids) + n_host_dropped:,} reads")
+                      f"of {pre_n:,} reads")
         if mode == "precontig":
             groups = cluster_reads(ids, seqs, k=cluster_k,
                                    min_shared=cluster_min_shared,
@@ -502,162 +562,269 @@ def run_profile(model_path, inputs, out_prefix: Path,
                               "bp": sum(len(by_id[m]) for m in members)})
         else:
             for rid, s in zip(ids, seqs):
-                units.append({"id": rid, "members": [rid], "seqs": [s],
-                              "windows": [s[:W]], "virtual": [False],
-                              "cov": 1.0, "bp": len(s)})
+                units.append({"id": rid, "members": [rid],
+                              "seqs": [s], "windows": [s[:W]],
+                              "virtual": [False], "cov": 1.0,
+                              "bp": len(s)})
 
-    if verbose:
-        print(f"omniphyl profile [{mode}]: {len(units)} units, "
-              f"{sum(len(u['windows']) for u in units):,} model inputs")
+    stats = UnitBuildStats(
+        mode=mode, n_raw_records=n_raw_records, raw_bp=raw_bp,
+        n_host_dropped=n_host_dropped,
+        host_dropped_bp=host_dropped_bp,
+        n_units=len(units),
+        n_windows=sum(len(u["windows"]) for u in units),
+        retained_reads=sum(len(u["members"]) for u in units),
+        retained_bp=sum(u["bp"] for u in units))
+    return units, stats
 
-    # chunked inference + incremental pooling. predict_sequences
-    # materializes every head output for every input row (the domains
-    # head alone is B x D floats), so holding one BatchPredictions
-    # across ALL windows OOMs at metagenome scale — observed SIGKILL
-    # on Kaggle. Pool each unit's rows as fixed-size chunks complete;
-    # only the pooled running sums are retained. A single unit with
-    # more windows than the chunk is sliced across chunks (its sums
-    # still pool correctly).
-    POOL_CHUNK = 20000                          # windows per predict call
 
-    def _pool_chunk(slices):
-        """Predict one chunk -> accumulate per-unit running sums."""
-        seqs_r, seqs_v = [], []
-        rows_map = []                            # per slice: (u, rr, rv)
-        for u, off, take in slices:
-            rr, rv = [], []
-            for w, v in zip(u["windows"][off:off + take],
-                            u["virtual"][off:off + take]):
-                if v:
-                    rv.append(len(seqs_v))
-                    seqs_v.append(w)
-                else:
-                    rr.append(len(seqs_r))
-                    seqs_r.append(w)
-            rows_map.append((u, rr, rv))
-        bp_r = (pred.predict_sequences(
-            seqs_r, batch_size=batch_size, virtual_joined=False)
-            if seqs_r else None)
-        bp_v = (pred.predict_sequences(
-            seqs_v, batch_size=batch_size, virtual_joined=True)
-            if seqs_v else None)
+def _pool_chunk(pred: OmniPhylPredictor, slices, batch_size: int):
+    """Predict one slice chunk -> accumulate per-unit running sums.
 
-        def rows(name, rr, rv, dict_key=None):
-            parts = []
-            for bp, idxs in ((bp_r, rr), (bp_v, rv)):
-                if bp is None or not idxs:
-                    continue
-                arr = getattr(bp, name)
-                if arr is None:
-                    continue
-                a = arr[dict_key] if dict_key is not None else arr
-                parts.append(a[idxs])
-            return np.concatenate(parts) if parts else None
+    predict_sequences materializes every head output for every input
+    row (the domains head alone is B x D floats), so holding one
+    BatchPredictions across ALL windows OOMs at metagenome scale —
+    observed SIGKILL on Kaggle. Only the pooled running sums are
+    retained on u["acc"]."""
+    seqs_r, seqs_v = [], []
+    rows_map = []                            # per slice: (u, rr, rv)
+    for u, off, take in slices:
+        rr, rv = [], []
+        for w, v in zip(u["windows"][off:off + take],
+                        u["virtual"][off:off + take]):
+            if v:
+                rv.append(len(seqs_v))
+                seqs_v.append(w)
+            else:
+                rr.append(len(seqs_r))
+                seqs_r.append(w)
+        rows_map.append((u, rr, rv))
+    bp_r = (pred.predict_sequences(
+        seqs_r, batch_size=batch_size, virtual_joined=False)
+        if seqs_r else None)
+    bp_v = (pred.predict_sequences(
+        seqs_v, batch_size=batch_size, virtual_joined=True)
+        if seqs_v else None)
 
-        for u, rr, rv in rows_map:
-            a = u.setdefault("acc", {
-                "n": 0, "logp": {}, "pod": {},
-                "cf": 0.0, "af": None, "dom": None})
-            n_win = len(rr) + len(rv)
-            a["n"] += n_win
+    def rows(name, rr, rv, dict_key=None):
+        parts = []
+        for bp, idxs in ((bp_r, rr), (bp_v, rv)):
+            if bp is None or not idxs:
+                continue
+            arr = getattr(bp, name)
+            if arr is None:
+                continue
+            a = arr[dict_key] if dict_key is not None else arr
+            parts.append(a[idxs])
+        return np.concatenate(parts) if parts else None
+
+    for u, rr, rv in rows_map:
+        a = u.setdefault("acc", {
+            "n": 0, "logp": {}, "pod": {},
+            "cf": 0.0, "af": None, "dom": None})
+        n_win = len(rr) + len(rv)
+        a["n"] += n_win
+        for t in pred.cls_targets:
+            a["logp"][t] = a["logp"].get(t, 0.0) + \
+                rows("logp", rr, rv, t).sum(0)
+            a["pod"][t] = a["pod"].get(t, 0.0) + \
+                float(rows("p_ood", rr, rv, t).sum())
+        r = rows("coding_frac", rr, rv)
+        if r is not None:
+            a["cf"] += float(r.sum())
+        r = rows("active_frame", rr, rv)
+        if r is not None:
+            a["af"] = r.sum(0) + (a["af"]
+                                  if a["af"] is not None else 0)
+        r = rows("domains", rr, rv)
+        if r is not None:
+            a["dom"] = r.sum(0) + (a["dom"]
+                                   if a["dom"] is not None else 0)
+
+
+def iter_unit_inferences(pred: OmniPhylPredictor, units: list,
+                         batch_size: int = 256, pool_chunk: int = 0,
+                         verbose: bool = True,
+                         progress_label: str = "profile"
+                         ) -> Iterator[UnitInference]:
+    """Stream chunked predictions and yield each unit's pooled
+    UnitInference as soon as its windows complete.
+
+    The old fixed POOL_CHUNK=20000 allocated [20000, C_species]
+    float32 per chunk — 8 GB at ToL scale (C~100k) — and retained one
+    [C_species] running-sum vector per unit until ALL chunks finished
+    (~60 GB at 150k units). Here the chunk size scales down with the
+    largest head so transient logp stays < ~1 GB, and each unit's
+    accumulator is popped and freed the moment its windows are pooled.
+    """
+    if pool_chunk <= 0:
+        max_c = max((len(pred.vocab.get(t, {})) + 1
+                     for t in pred.cls_targets), default=1)
+        # bound transient [pool_chunk, max_c] float32 below ~1 GB
+        pool_chunk = min(20000, max(512, int(2.5e8 // max_c)))
+
+    n_units = len(units)
+    emit_idx = 0
+    done_windows = 0
+
+    def _emit_ready():
+        nonlocal emit_idx
+        while emit_idx < n_units:
+            u = units[emit_idx]
+            if not u["windows"]:
+                emit_idx += 1                 # nothing to pool
+                continue
+            a = u.get("acc")
+            if a is None or a["n"] < len(u["windows"]):
+                break                         # slices still pending
+            a = u.pop("acc")                  # free [C_species] sums
+            nn = max(a["n"], 1)
+            # Arithmetic mean of log-probabilities is an unnormalized
+            # log-geometric-mean (mean(log p) <= log(mean p) by
+            # Jensen's); renormalize over the known classes (cols 1..)
+            # so multi-window units keep ~1 total probability mass.
+            pooled = {}
             for t in pred.cls_targets:
-                a["logp"][t] = a["logp"].get(t, 0.0) + \
-                    rows("logp", rr, rv, t).sum(0)
-                a["pod"][t] = a["pod"].get(t, 0.0) + \
-                    float(rows("p_ood", rr, rv, t).sum())
-            r = rows("coding_frac", rr, rv)
-            if r is not None:
-                a["cf"] += float(r.sum())
-            r = rows("active_frame", rr, rv)
-            if r is not None:
-                a["af"] = r.sum(0) + (a["af"]
-                                      if a["af"] is not None else 0)
-            r = rows("domains", rr, rv)
-            if r is not None:
-                a["dom"] = r.sum(0) + (a["dom"]
-                                       if a["dom"] is not None else 0)
+                v = (a["logp"][t] / nn).copy()
+                v[0] = -1e9
+                m = v.max()
+                v = v - (m + np.log(np.exp(v - m).sum()))
+                pooled[t] = v.reshape(1, -1)
+            emit_idx += 1
+            yield UnitInference(
+                unit_id=u["id"], members=list(u["members"]),
+                seqs=list(u["seqs"]), n_windows=len(u["windows"]),
+                bp=u["bp"], cov=u["cov"], pooled_logp=pooled,
+                p_ood={t: float(a["pod"][t] / nn)
+                       for t in pred.cls_targets},
+                coding_prob=float(a["cf"] / nn),
+                active_frame_mean=(
+                    a["af"] / nn if a["af"] is not None else None),
+                domains_mean=(
+                    a["dom"] / nn if a["dom"] is not None else None))
 
-    # build slices: units in order, intra-unit slicing for units
-    # larger than POOL_CHUNK
+    # slices: units in order, intra-unit slicing for units larger
+    # than pool_chunk
     slices, nw = [], 0
     for u in units:
         off = 0
         while off < len(u["windows"]):
-            take = min(POOL_CHUNK - nw, len(u["windows"]) - off)
+            take = min(pool_chunk - nw, len(u["windows"]) - off)
             slices.append((u, off, take))
             off += take
             nw += take
-            if nw >= POOL_CHUNK:
-                _pool_chunk(slices)
+            if nw >= pool_chunk:
+                _pool_chunk(pred, slices, batch_size)
+                done_windows += nw
                 if verbose:
-                    done = sum((x.get("acc") or {}).get("n", 0)
-                               for x in units)
-                    print(f"  profile: pooled {done:,} windows",
-                          flush=True)
+                    print(f"  {progress_label}: pooled "
+                          f"{done_windows:,} windows", flush=True)
                 slices, nw = [], 0
+                yield from _emit_ready()
     if slices:
-        _pool_chunk(slices)
+        _pool_chunk(pred, slices, batch_size)
+        done_windows += nw
+    yield from _emit_ready()
 
-    # per-unit pooled calls
+
+def summarize_unit_function(ui: UnitInference, pred: OmniPhylPredictor,
+                            domain_threshold: float = 0.5,
+                            id2dom: dict | None = None) -> dict:
+    """Per-unit functional summary: coding status, dominant frame,
+    Pfam/InterPro domain ids, and an in-frame peptide when the unit
+    is called coding."""
+    if id2dom is None:
+        id2dom = {i: d for d, i in pred.domain_vocab.items()}
+    doms = []
+    if pred.domain_vocab and ui.domains_mean is not None:
+        mp = ui.domains_mean
+        doms = [id2dom[i] for i in np.argsort(-mp)
+                if mp[i] >= domain_threshold]
+    coding_prob = ui.coding_prob
+    status = ("coding" if coding_prob >= CODING_HI else
+              "noncoding" if coding_prob < CODING_LO else "ambig")
+    frame = (int(ui.active_frame_mean.argmax())
+             if ui.active_frame_mean is not None else -1)
+    longest = max(ui.seqs, key=len) if ui.seqs else ""
+    pep = ""
+    if status == "coding" and 0 <= frame < 6 and longest:
+        pep = translate_frame(longest, frame)
+    frame_lbl = (f"{'+' if frame < 3 else '-'}{frame % 3}"
+                 if 0 <= frame < 6 else "none")
+    return {"coding_status": status, "frame": frame_lbl,
+            "domains": doms, "pep": pep}
+
+
+def run_profile(model_path, inputs, out_prefix: Path,
+                mode: str = "auto", reads2=None,
+                window: int = 500, stride: int = 250,
+                batch_size: int = 256, device: str = "auto",
+                flat_prior_tau: float | None = None,
+                conf_tau: float = 0.5, anc_tau: float = 0.2,
+                cluster_k: int = 21, cluster_min_shared: int = 2,
+                cluster_max_kmer_freq: float = 0.10,
+                cluster_max_reads: int = 64,
+                min_overlap: int = 30,
+                pack_below: int = 300,
+                domain_threshold: float = 0.5,
+                pool_reads: bool = False,
+                host_filter=None,
+                host_min_contain: float = 0.5,
+                verbose: bool = True) -> dict:
+    """Run profiling; writes precontig/taxonomy/function outputs;
+    returns the summary dict."""
+    out_prefix = Path(out_prefix)
+    pred = OmniPhylPredictor(model_path, device=device,
+                             flat_prior_tau=flat_prior_tau,
+                             verbose=verbose)
+
+    units, stats = build_units(
+        inputs, mode=mode, reads2=reads2, window=window, stride=stride,
+        cluster_k=cluster_k, cluster_min_shared=cluster_min_shared,
+        cluster_max_kmer_freq=cluster_max_kmer_freq,
+        cluster_max_reads=cluster_max_reads, min_overlap=min_overlap,
+        pack_below=pack_below, pool_reads=pool_reads,
+        host_filter=host_filter, host_min_contain=host_min_contain,
+        verbose=verbose)
+    mode = stats.mode
+
+    if verbose:
+        print(f"omniphyl profile [{mode}]: {stats.n_units} units, "
+              f"{stats.n_windows:,} model inputs")
+
+    # per-unit pooled calls (streamed: each unit's accumulator is
+    # freed the moment its windows finish pooling)
+    id2dom = {i: d for d, i in pred.domain_vocab.items()}
     tax_rows = []
     read_assign: dict[str, tuple] = {}
-    total_reads = sum(len(u["members"]) for u in units) or 1
-    total_bp = sum(u["bp"] for u in units) or 1
-    for u in units:
-        if not u["windows"]:
-            continue
-        a, nn = u["acc"], max(u["acc"]["n"], 1)
-        # Arithmetic mean of log-probabilities is an unnormalized
-        # log-geometric-mean (mean(log p) <= log(mean p) by Jensen's
-        # inequality); without log-softmax renormalization over the
-        # known classes (cols 1..), total probability mass collapses
-        # across multi-window units and conf_tau rejects deeper ranks.
-        pooled = {}
-        for t in pred.cls_targets:
-            v = (a["logp"][t] / nn).copy()
-            v[0] = -1e9
-            m = v.max()
-            v = v - (m + np.log(np.exp(v - m).sum()))
-            pooled[t] = v.reshape(1, -1)
+    total_reads = stats.retained_reads or 1
+    total_bp = stats.retained_bp or 1
+    for ui in iter_unit_inferences(pred, units, batch_size=batch_size,
+                                   verbose=verbose):
         call = pred.call(
-            pooled, conf_tau=conf_tau, anc_tau=anc_tau,
-            p_ood={t: np.array([a["pod"][t] / nn])
+            ui.pooled_logp, conf_tau=conf_tau, anc_tau=anc_tau,
+            p_ood={t: np.array([ui.p_ood[t]])
                    for t in pred.cls_targets})[0]
-        doms = []
-        if pred.domain_vocab and a["dom"] is not None:
-            mp = a["dom"] / nn
-            id2dom = {i: d for d, i in pred.domain_vocab.items()}
-            doms = [id2dom[i] for i in np.argsort(-mp)
-                    if mp[i] >= domain_threshold]
-        coding_prob = a["cf"] / nn
-        status = ("coding" if coding_prob >= CODING_HI else
-                  "noncoding" if coding_prob < CODING_LO else "ambig")
-        frame = (int((a["af"] / nn).argmax())
-                 if a["af"] is not None else -1)
-        longest = max(u["seqs"], key=len) if u["seqs"] else ""
-        pep = ""
-        if status == "coding" and 0 <= frame < 6 and longest:
-            pep = translate_frame(longest, frame)
-        frame_lbl = (f"{'+' if frame < 3 else '-'}{frame % 3}"
-                     if 0 <= frame < 6 else "none")
+        fs = summarize_unit_function(ui, pred,
+                                     domain_threshold=domain_threshold,
+                                     id2dom=id2dom)
         tax_rows.append({
-            "unit": u["id"], "mode": mode,
-            "n_members": len(u["members"]), "n_windows":
-            len(u["windows"]),
-            "length": max((len(s) for s in u["seqs"]), default=0),
-            "member_bp": u["bp"],
-            "cov": u["cov"] if mode == "contig" else "",
+            "unit": ui.unit_id, "mode": mode,
+            "n_members": len(ui.members), "n_windows": ui.n_windows,
+            "length": max((len(s) for s in ui.seqs), default=0),
+            "member_bp": ui.bp,
+            "cov": ui.cov if mode == "contig" else "",
             "deepest_rank": call.deepest_rank or "unclassified",
             "lineage": call.lineage,
             "conf_at_deepest": (round(call.path_conf[call.deepest_rank],
                                       4) if call.deepest_rank else 0.0),
             "p_ood_domain": round(call.p_ood.get("domain", 0.0), 4),
-            "coding_prob": round(coding_prob, 4),
-            "coding_status": status, "frame": frame_lbl,
-            "domains": ",".join(doms), "pep": pep,
-            "_seqs": u["seqs"],
+            "coding_prob": round(ui.coding_prob, 4),
+            "coding_status": fs["coding_status"], "frame": fs["frame"],
+            "domains": ",".join(fs["domains"]), "pep": fs["pep"],
+            "_seqs": ui.seqs,
         })
-        for m in u["members"]:
+        for m in ui.members:
             read_assign[m] = (call.lineage, call.deepest_rank)
 
     # ---------------- abundance ------------------------------------------
@@ -739,8 +906,8 @@ def run_profile(model_path, inputs, out_prefix: Path,
     summary = {
         "mode": mode,
         "n_units": len(tax_rows),
-        "host_filtered_units": (n_host_dropped
-                               if host_km is not None else ""),
+        "host_filtered_units": (stats.n_host_dropped
+                               if host_filter is not None else ""),
         "n_reads": (total_reads if mode != "contig" else ""),
         "n_lineages": len(abund),
         "unclassified_fraction": round(uncl, 4),

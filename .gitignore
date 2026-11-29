@@ -24,8 +24,9 @@ labels.meta.json
 *.pth
 eval_report.md
 
-# conventional output dirs
-data/
+# conventional output dirs (anchor root /data/ so src/omniphyl/data/
+# bundled package data stays tracked)
+/data/
 runs/
 *.egg-info/
 
