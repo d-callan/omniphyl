@@ -1,7 +1,8 @@
 # OmniPhyl
 
-Twin-model eukaryotic gene annotator and taxonomic profiler built on
-FCGR positional channels:
+Twin-model genomic machine-learning stack built on FCGR positional
+channels — currently deployed as a eukaryotic gene annotator and
+reference-free taxonomic profiler:
 
 - **Stage 1 — base model.** One shared encoder, multi-task heads:
   taxonomy classification per 500 bp window (whole-tree, calibrated
@@ -34,8 +35,10 @@ tools, no index builds, no reference panels.
   as `n_chimeric_contigs` + per-contig calls in `contig_summary.tsv`.
 
 `omniphyl profile` lets you profile anything with no reference db. It
- classifies against the whole NCBI tree directly — contigs or raw reads. 
- No index build, no curated panel; same model works across clades.
+classifies against the whole NCBI tree directly — contigs or raw reads.
+No index build, no curated panel; same model works across clades. This
+is the substrate we expect community-level applications (below) to be
+built on.
 
 ## Inference quickstart
 
@@ -73,8 +76,10 @@ pipeline programmatically. A `res.pkl` Stage-1 cache can be dumped
 
 ## Future directions
 
-Planned inference modes on the same twin-model stack — see
-`docs/use-cases.md` for the full catalog and feasibility notes.
+Inference modes and applications on the same twin-model stack — see
+`docs/use-cases.md` for the full catalog and feasibility notes. The
+first group is planned engineering on proven machinery; the second is
+applications we are actively exploring but have not yet benchmarked.
 
 - **`omniphyl screen` — pathogen screening.** A dedicated script
   answering "how confident is the model that this sample contains
@@ -95,6 +100,26 @@ Planned inference modes on the same twin-model stack — see
 - **Strain / sub-species typing.** Below-species calls for lineage
   tracking (FCGR precedent is strong on viral clades; cultivar-level
   is the hard regime).
+
+### Exploratory: metagenomics and surveillance
+
+These are the application regimes we think the stack is likely suited
+for next, but they are untested — treat as directions, not claims.
+
+- **Community profiling.** `profile` already classifies contigs and
+  raw reads without a reference index; extending it from single
+  genomes to mixed-community samples (shotgun metagenomes) would
+  aggregate pooled per-window calls into a composition estimate.
+  Clade coverage is broad by design; abundance estimation and
+  composition accuracy are unvalidated.
+- **Environmental surveillance.** Pathogen detection in low-complexity
+  environmental samples — e.g., flagging a pathogen present at low
+  abundance in wastewater, the regime that today typically requires
+  targeted amplicon sequencing. The calibrated per-rank confidence
+  plus OOD machinery is the right shape for rare-signal detection
+  (say *what* is present and *how sure* at each rank, rather than
+  forcing a call), but sensitivity at low abundance has not been
+  measured.
 
 ## Docs
 
