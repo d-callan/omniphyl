@@ -16,7 +16,7 @@
 1. **Prior weighting (`flat_prior_tau`):** `profile` defaults to the checkpoint's training prior (`MAP` relative abundance), which penalizes rare taxa with 1 RefSeq assembly relative to heavily sequenced taxa. `screen` defaults to **`flat_prior_tau = 0.0`** (prior-balanced likelihood ratios across known classes, while `OmniPhylPredictor.predict_sequences` keeps `p_ood` anchored at `train_flat_tau`; see `src/omniphyl/model.py:731-735, 816-832`).
 2. **Sibling & near-neighbor specificity:** In environmental/wastewater shotgun reads, soil *Bacillus cereus* or marine *Vibrio natriegens* can throw 1–2 conserved windows onto *Bacillus anthracis* or *Vibrio cholerae* under hard `argmax`. Conversely, two near-identical pathogenic species (*Brucella abortus* vs. *B. melitensis*, >99% ANI; *Leishmania donovani* vs. *L. infantum*) split species posterior ~50/50 so neither clears a single-species confidence gate. `screen` explicitly computes **top-competitor log-odds margins** and **congeneric pathogen-complex rollups**.
 3. **Emerging / out-of-vocab pathogen sensitivity (`NOVEL_LINEAGE`):** A divergent *Filoviridae* or *Orthohantavirus* (or a panel species absent from a checkpoint's `species` vocabulary) resolves confidently to `genus` or `family` (`path_conf >= 0.75`) with elevated `p_ood["species"]`. `profile` buries these as `unclassified_<clade>` rows at `0.0004%` abundance; `screen` surfaces them as `NOVEL_LINEAGE` alerts.
-4. **Locus multiplicity vs. PCR/rRNA pileups:** Four reads piled onto one conserved 16S/rRNA locus merge into **1 pre-contig unit** (`n_units = 1`), whereas four reads sampled from four unlinked coding genes yield **4 distinct units** (`n_units = 4`). `screen` grades hits (`CONFIRMED` vs. `PUTATIVE`) primarily by **independent unit count + low-complexity filtering**, and runs functional translation/domain extraction **only on hit-supporting units** (<1% of a metagenome).
+4. **Locus multiplicity vs. PCR/rRNA pileups:** Four reads piled onto one conserved 16S/rRNA locus share nearly all their canonical k-mers, whereas four reads sampled from four unlinked coding genes share none. `screen` therefore grades hits (`CONFIRMED` vs. `PUTATIVE`) by **distinct k-mer breadth** (`distinct_bp` — the union of k-mers across supporting units) and **`n_loci`** — the count of units each contributing >= 100 unseen k-mers — plus low-complexity filtering, **not raw unit count**, so pileup depth and cluster granularity cannot manufacture independent evidence. Functional translation/domain extraction still runs **only on hit-supporting units** (<1% of a metagenome).
 
 ### 0.2 Repository, Conda Environment & Dependency Rules
 - **Repository root:** `/home/danielle/Documents/veg/omniphyl`
@@ -316,9 +316,11 @@ For a batch of $B$ complexity-passing units with stacked `lp[t]: Tensor[B, C_t]`
 
 ### 4.4 Sample-Level Aggregation & Alert Grading (`CONFIRMED` / `PUTATIVE` / `NOVEL_LINEAGE` / `GENUS_COMPLEX`)
 Aggregate supporting units per detected target / watched clade:
-- `n_units`: number of distinct supporting units (in `precontig` mode, distinct non-overlapping unitigs/clusters $\approx$ distinct genomic loci; in `contig` mode, distinct contigs; in `raw` mode, distinct reads).
+- `n_units`: number of distinct supporting units (clustered or not — reported for transparency only; **never** used as an evidence count on its own).
+- `n_loci`: greedy count of supporting units each contributing >= `LOCUS_MIN_NEW_BP` (100) previously-unseen canonical k-mers — the actual independent-locus estimate; pileup-derived duplicates and split-cluster fragments add ~0 and cannot inflate it.
 - `n_reads`: total member reads across supporting units (`""` in `contig` mode).
-- `supporting_bp`: sum of `u.bp` across supporting units.
+- `supporting_bp`: sum of `u.bp` across supporting units (redundant member bp).
+- `distinct_bp`: union of canonical k-mers across all supporting unit seqs + 20 — genuinely distinct sequence observed, immune to pileup depth.
 - `seq_abundance`: fraction of retained non-host reads (`precontig`/`raw`) or cov-weighted bases (`contig`), matching `profile.py:664-669`.
 - `coding_unit_frac`: fraction of supporting units with `coding_prob >= CODING_HI` (`0.5`).
 - `mean_conf`, `max_conf`: mean and max `path_conf` across supporting units.
@@ -328,13 +330,13 @@ Aggregate supporting units per detected target / watched clade:
 
 **Sample-Level Status Thresholds (CLI-configurable, documented defaults):**
 - Default multi-locus confirmation floor:
-  - In `precontig` / `raw` mode: `min_confirm_units: int = 3`, `min_confirm_bp: int = 450` (requires at least 3 non-overlapping read clusters / loci — rules out a single conserved rRNA/housekeeping hit or single index-hopped read pair!).
+  - In `precontig` / `raw` mode: `min_confirm_units: int = 3` (applied to `n_loci`, not `n_units`) **and** `distinct_bp >= min_confirm_bp: int = 450` — requires at least 3 k-mer-disjoint loci of genuinely new sequence (rules out a single conserved rRNA/housekeeping hit or single index-hopped read pair!). `distinct_bp >= min_confirm_contig_bp` alone also confirms (the single-broad-unit case).
   - In `contig` mode (assembled contigs, where an entire viral genome or bacterial plasmid may be **1 single long contig**!): a single long contig with `supporting_bp >= 1500` (`min_confirm_contig_bp: int = 1500`, i.e. $\ge 3$ non-overlapping 500 bp windows) **or** `n_units >= min_confirm_units` qualifies for confirmation.
 - Single-unit trace floor (`PUTATIVE`):
   - If `1 <= n_units < min_confirm_units` (and in `contig` mode `supporting_bp < min_confirm_contig_bp`):
     require stricter per-unit specificity **`max_conf >= putative_conf_tau` (`0.80`) AND `median_margin >= putative_margin_tau` (`1.0` nat $\approx 2.7\times$ odds)** to emit as `PUTATIVE`; otherwise drop as sub-threshold noise!
   - *Why:* Allows `omniphyl screen` to detect a genuine 1–2 read trace of *Ebolavirus* or *Variola* when the k-mer/AA signature is unmistakable (`conf >= 0.80`, `margin >= 1.0`), while suppressing marginal 1-read `conf = 0.66` boundary noise across 1,000+ panel species (multiple-testing protection).
-- For `GENUS_COMPLEX` and `NOVEL_LINEAGE` clade hits: apply the same locus floor (`n_units >= min_confirm_units` or contig `supporting_bp >= min_confirm_contig_bp`, else require `max_conf >= 0.85` and `n_units >= 2` so a single noisy read never triggers a "novel pathogen" alarm).
+- For `GENUS_COMPLEX` and `NOVEL_LINEAGE` clade hits: apply the same locus floor (contig `supporting_bp >= min_confirm_contig_bp`, else require `max_conf >= 0.85` and `n_loci >= 2` so a single noisy read never triggers a "novel pathogen" alarm).
 
 ### 4.5 Separation of Pathogen Alerts vs. Background/Commensal Indicators
 - Targets with `tier in {"priority", "strict_pathogen", "ag_aquaculture", "vector"}` (plus `opportunist_commensal` **only** when `--include-opportunists` is passed, e.g. for sterile CSF/blood clinical metagenomes) are emitted to **`<out>.hits.tsv`** (and determine `alert_level` in `report.json`).
@@ -393,7 +395,7 @@ Shared input / unit / model flags (via _common_model_args + _common_unit_args):
 
 1. **`<out>.hits.tsv`** — Detected pathogen/surveillance targets, sorted by `(status_rank, tier_rank, -n_units, -mean_conf)` where `status_rank` orders `CONFIRMED` $\to$ `GENUS_COMPLEX` $\to$ `NOVEL_LINEAGE` $\to$ `PUTATIVE`, and `tier_rank` orders `priority` $\to$ `strict_pathogen` $\to$ `ag_aquaculture` $\to$ `opportunist_commensal` $\to$ `vector`. Always written with header even when 0 hits are found:
    ```text
-   status	tier	brc_priority	host_group	rank	name	display_name	taxid	n_units	n_reads	supporting_bp	seq_abundance	mean_conf	max_conf	median_margin	mean_p_ood_species	coding_unit_frac	top_domains	lineage	notes
+   status	tier	brc_priority	host_group	rank	name	display_name	taxid	n_units	n_loci	n_reads	supporting_bp	distinct_bp	seq_abundance	mean_conf	max_conf	median_margin	mean_p_ood_species	coding_unit_frac	top_domains	lineage	notes
    ```
    - `notes`: `""` on `CONFIRMED`/`PUTATIVE`, `"complex:Brucella abortus,Brucella melitensis"` on `GENUS_COMPLEX`, or `"novel_or_oov_under:Filoviridae (watched: Orthoebolavirus zairense, ...)"` on `NOVEL_LINEAGE`.
 
@@ -439,7 +441,7 @@ Shared input / unit / model flags (via _common_model_args + _common_unit_args):
    1. **Panel integrity & presets:** Bundled `pathogen_panel.tsv` + `.meta.json` load cleanly; presets `priority < human < surveillance < brc-all` obey expected subset relationships; custom TSV + `--targets` resolution work; `"None"` strings absent.
    2. **`profile.py` refactor parity:** Running `run_profile` on synthetic paired reads (`precontig`), single reads (`raw`), and contigs (`contig`) produces valid schemas, streaming `acc` eviction leaves zero leftover `"acc"` dicts on `units`, and dynamic `pool_chunk` scales down when `max_c > 50_000`.
    3. **Rare spike-in detection (`CONFIRMED` vs `PUTATIVE`):** Build a synthetic checkpoint where known sequence motifs Deterministically activate class weights (by setting final linear head rows directly onto known FCGR/hash signatures, no stochastic training needed):
-      - `4` pathogen reads spiked into `200` background commensal reads $\to$ `CONFIRMED` hit (`n_units >= 3` or `4` distinct reads, `alert_level == "CRITICAL"`).
+      - `4` pathogen reads spiked into `200` background commensal reads $\to$ `CONFIRMED` hit (`n_loci >= 3` + `distinct_bp >= 450`, `alert_level == "CRITICAL"`); a deep identical-read pileup on **one** locus $\to$ `PUTATIVE` at best (`n_loci == 1`), however it is split into units.
       - `1` high-confidence, high-margin pathogen read in `200` background reads $\to$ `PUTATIVE` hit; `1` weak-margin read (`margin < putative_margin_tau`) $\to$ suppressed (`CLEAR`).
    4. **Benign sibling decoy rejection (False-Positive Control):** Checkpoint has `genus = Bacillus` with two species: `Bacillus anthracis` (panel `priority`) and `Bacillus cereus` (non-panel benign sibling). Feed units where `B. cereus` beats `B. anthracis` (`margin < 0`) OR `B. anthracis` barely leads `B. cereus` (`margin = 0.15 < margin_tau = 0.50`) $\to$ **zero pathogen hits** (`alert_level == "CLEAR"`).
    5. **Congeneric pathogen complex rescue (`GENUS_COMPLEX`):** Checkpoint has `genus = Brucella` with two panel `priority` species (`Brucella abortus`, `Brucella melitensis`) given identical logit rows so every unit splits species probability 50/50 (`margin = 0.0` at `species`, `conf = 0.98` at `genus = Brucella`) $\to$ rescued as **`GENUS_COMPLEX`** at `genus = Brucella` rather than lost!

@@ -202,13 +202,16 @@ def _screen_parser(sub):
                     help="min species p_ood for NOVEL_LINEAGE alerts "
                          "(default: 0.35)")
     th.add_argument("--min-confirm-units", type=int, default=3,
-                    help="min independent units for CONFIRMED status "
+                    help="min independent loci (units each adding "
+                         ">=100 unseen k-mers) for CONFIRMED status "
                          "(default: 3)")
     th.add_argument("--min-confirm-bp", type=int, default=450,
-                    help="min supporting bp across units for CONFIRMED "
-                         "status in read modes (default: 450)")
+                    help="min distinct k-mer bp across supporting "
+                         "units for CONFIRMED status in read modes "
+                         "(default: 450)")
     th.add_argument("--min-confirm-contig-bp", type=int, default=1500,
-                    help="min bp on a single assembled contig for "
+                    help="min bp on a single assembled contig, or "
+                         "distinct-bp single-locus floor, for "
                          "CONFIRMED status (default: 1500)")
     th.add_argument("--putative-conf-tau", type=float, default=0.80,
                     help="min max-unit path confidence to retain a "
