@@ -1,18 +1,26 @@
 # OmniPhyl
 
 Twin-model genomic machine-learning stack built on FCGR positional
-channels — currently deployed as a eukaryotic gene annotator and
-reference-free taxonomic profiler:
+channels — a tree-of-life gene annotator, reference-free taxonomic
+profiler, and curated-panel pathogen screener:
 
 - **Stage 1 — base model.** One shared encoder, multi-task heads:
   taxonomy classification per 500 bp window (whole-tree, calibrated
   per-rank confidence + OOD probabilities) and structural tracks
   (coding, boundary, frame, domain) binned to contig resolution.
+  Current checkpoints train on ~21k genomes across bacteria, archaea,
+  fungi, protists, and viruses; a full tree-of-life expansion —
+  metazoans, plants, organelles, and lab-inaccessible diversity via
+  MAGs/SAGs — is planned as a dedicated TACC training run
+  (`docs/tol-corpus-vista-plan.md`).
 - **Stage 2 — neural refiner.** Per-base decoder conditioned on the
   Stage-1 track stack *and* the genome's taxonomy call, so structure
   decoding is clade-aware (a *Plasmodium* genome and an *E. coli*
-  genome decode differently). Trained on 8 genomes across protists,
-  fungi, archaea, and bacteria.
+  genome decode differently). Trained on a 13-genome tree-of-life
+  panel — bacteria through vertebrates, plus organelles and
+  alternate genetic codes — up from the original 8-genome microbial
+  set (`scripts/build_refiner_panel.py`); the TACC run targets a
+  ~60-genome refiner corpus.
 
 ## What it's for
 
