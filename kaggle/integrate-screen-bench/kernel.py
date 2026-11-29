@@ -1,0 +1,197 @@
+"""omniphyl-integrate-screen-bench — clinical ground-truth screen eval.
+
+Runs `omniphyl screen` on six runs from the INTEGRATE cohort
+(PRJEB62473; Cunningham-Oakes et al., Genome Medicine 2025,
+doi:10.1186/s13073-025-01478-w) where per-sample diagnostic truth is
+known from traditional diagnostics + Luminex xTAG GPP
+(supplementary file MOESM10). Sample selection and per-run truth in
+kaggle/integrate-screen-bench/truth.tsv:
+
+  ERR11474981  Study_5038 RNA  all-negative control
+  ERR11495252  Study_5076 RNA  EAEC+ (Luminex) -> expect E. coli indicator
+  ERR11474975  Study_5277 DNA  Campylobacter+ shallow run (586k pairs)
+  ERR11494420  Study_4943 DNA  Campylobacter+ deep run (20.4M pairs)
+  ERR11503858  Study_6368 DNA  Salmonella+ (culture; Luminex miss)
+  ERR11476932  Study_1299 RNA  Norovirus+ only (RNA virus)
+
+Verdicts per run: TP / TIER_MISS / OVERCALL / FN / CLEAN / FP for the
+expected taxon (substring match on name/display_name/lineage in
+hits.tsv and indicators.tsv), plus extra_hits for any other
+strict_pathogen/priority hit (not necessarily FP — truth covers only
+the ~15 Luminex + ~8 traditional targets; genuine co-infections and
+unmeasured pathogens may appear).
+
+Datasets:
+  - daniellecallan/omniphyl-v6-ckpts  (w64_e15_best.pt base model)
+
+Output: /kaggle/working/{bench_report.tsv,bench_report.md,truth.tsv,
+        screen/<run>.{hits,indicators,evidence}.tsv,.report.{json,md}}
+"""
+import csv
+import glob
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+for host in ("github.com", "ftp.sra.ebi.ac.uk"):
+    try:
+        socket.create_connection((host, 443), timeout=10)
+    except OSError:
+        raise SystemExit(
+            "NO INTERNET on this kernel VM -- verify phone number at "
+            "kaggle.com/settings (required for internet), then re-push.")
+
+WORK = Path("/kaggle/working")
+REPO = "https://github.com/d-callan/omniphyl.git"
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("PYTHONUNBUFFERED", "1")
+
+subprocess.run(["git", "clone", "--depth", "1", REPO,
+                str(WORK / "omniphyl")], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-e",
+                str(WORK / "omniphyl"), "--quiet"], check=True)
+
+
+def find_one(pattern: str) -> str:
+    hits = sorted(glob.glob(f"/kaggle/input/**/{pattern}", recursive=True))
+    if not hits:
+        raise SystemExit(f"missing {pattern} under /kaggle/input; "
+                         f"mounted={os.listdir('/kaggle/input')}")
+    return hits[0]
+
+
+MODEL = find_one("w64_e15_best.pt")
+TRUTH = next((p for p in (
+        WORK / "omniphyl/kaggle/integrate-screen-bench/truth.tsv",
+        WORK / "truth.tsv",
+        *(Path(x) for x in glob.glob("/kaggle/input/**/truth.tsv",
+                                     recursive=True)))
+        if p.exists()), None)
+if TRUTH is None:
+    raise SystemExit("truth.tsv not found")
+shutil.copy2(TRUTH, WORK / "truth.tsv")
+
+FQDIR = WORK / "fastq"
+OUTDIR = WORK / "screen"
+FQDIR.mkdir(exist_ok=True)
+OUTDIR.mkdir(exist_ok=True)
+
+
+def dl(url: str, dest: Path) -> None:
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    subprocess.run(["curl", "-fSL", "--retry", "3", "-o", str(dest),
+                    f"https://{url}"], check=True)
+
+
+def run_screen(fq1: Path, fq2: Path, pref: Path) -> None:
+    if Path(str(pref) + ".report.json").exists():
+        return
+    subprocess.run(
+        ["omniphyl", "screen", "--model", MODEL, str(fq1),
+         "--reads2", str(fq2), "--out", str(pref), "--batch-size", "512"],
+        check=True)
+
+
+def read_rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with open(path) as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
+
+
+def match(rows: list[dict], taxon: str) -> tuple[str, str]:
+    """Return (match_level, best_name). species match > genus match."""
+    tl = taxon.lower()
+    genus = tl.split()[0]
+    best = ""
+    for h in rows:
+        blob = "|".join(str(h.get(c, ""))
+                        for c in ("name", "display_name", "lineage")).lower()
+        if tl in blob:
+            return "species", h.get("name", "")
+        if genus in blob:
+            best = best or h.get("name", "")
+    return ("genus", best) if best else ("none", "")
+
+
+report_rows = []
+for t in csv.DictReader(open(TRUTH), delimiter="\t"):
+    run, exp, exp_tab = t["run_accession"], t["expected_taxon"], t["expected_table"]
+    u1, u2 = t["fastq_ftp"].split(";")
+    fq1, fq2 = FQDIR / f"{run}_1.fastq.gz", FQDIR / f"{run}_2.fastq.gz"
+    print(f"== {run} ({t['study_id']}, {t['library_source']}, "
+          f"expect {exp} in {exp_tab})", flush=True)
+    dl(u1, fq1); dl(u2, fq2)
+    pref = OUTDIR / run
+    run_screen(fq1, fq2, pref)
+
+    hits = read_rows(Path(str(pref) + ".hits.tsv"))
+    inds = read_rows(Path(str(pref) + ".indicators.tsv"))
+    rep = json.loads(Path(str(pref) + ".report.json").read_text())
+    alert = rep.get("alert_level", "")
+
+    verdict, detail = "", ""
+    if exp_tab == "none":
+        bad = [h["name"] for h in hits
+               if h.get("tier") in ("strict_pathogen", "priority")]
+        verdict = "FP" if bad else "CLEAN"
+        detail = ";".join(bad)
+    else:
+        lvl, nm = match(hits, exp)
+        if lvl != "none":
+            st = next(h["status"] for h in hits if h["name"] == nm)
+            verdict = ("OVERCALL" if exp_tab == "indicators"
+                       else f"TP_{st}")
+            detail = f"hits:{nm}({lvl},{st})"
+        else:
+            lvl, nm = match(inds, exp)
+            if lvl != "none":
+                verdict = ("TP_INDICATOR" if exp_tab == "indicators"
+                           else "TIER_MISS")
+                detail = f"indicators:{nm}({lvl})"
+            else:
+                verdict = "FN" if exp_tab == "hits" else "FN_INDICATOR"
+                detail = "not detected"
+
+    extra = [h["name"] for h in hits
+             if exp == "none" or exp.lower().split()[0] not in
+             "|".join(str(h.get(c, "")) for c in
+                      ("name", "display_name", "lineage")).lower()]
+    report_rows.append({
+        "run_accession": run, "study_id": t["study_id"],
+        "library_source": t["library_source"], "expected_taxon": exp,
+        "expected_table": exp_tab, "verdict": verdict,
+        "detail": detail, "alert_level": alert,
+        "n_hits": len(hits), "n_indicators": len(inds),
+        "extra_hits": ";".join(extra), "notes": t["notes"]})
+    print(f"   -> {verdict} {detail} (alert={alert})", flush=True)
+
+cols = ["run_accession", "study_id", "library_source", "expected_taxon",
+        "expected_table", "verdict", "detail", "alert_level",
+        "n_hits", "n_indicators", "extra_hits", "notes"]
+with open(WORK / "bench_report.tsv", "w", newline="") as fh:
+    w = csv.DictWriter(fh, fieldnames=cols, delimiter="\t")
+    w.writeheader()
+    w.writerows(report_rows)
+
+with open(WORK / "bench_report.md", "w") as fh:
+    fh.write("# INTEGRATE screen benchmark\n\n"
+             "PRJEB62473 ground truth vs `omniphyl screen` "
+             f"(model={os.path.basename(MODEL)})\n\n"
+             "| run | study | lib | expected | table | verdict | "
+             "alert | detail |\n|---|---|---|---|---|---|---|---|\n")
+    for r in report_rows:
+        fh.write(f"| {r['run_accession']} | {r['study_id']} | "
+                 f"{r['library_source']} | {r['expected_taxon']} | "
+                 f"{r['expected_table']} | **{r['verdict']}** | "
+                 f"{r['alert_level']} | {r['detail']} |\n")
+    fh.write("\nextra_hits in bench_report.tsv are candidate FPs but may "
+             "be genuine co-infections / pathogens outside the ~15-assay "
+             "diagnostic panel.\n")
+
+print("done -> bench_report.{tsv,md}")
