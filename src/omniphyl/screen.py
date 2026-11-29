@@ -26,8 +26,9 @@ import torch
 
 from .encode import dna_stats_encode
 from .model import OmniPhylPredictor, path_scores
-from .profile import (CODING_HI, UnitInference, build_units,
-                      iter_unit_inferences, summarize_unit_function)
+from .profile import (CODING_HI, UnitInference, _kmer_ids,
+                      build_units, iter_unit_inferences,
+                      summarize_unit_function)
 
 TIERS = ("priority", "strict_pathogen", "ag_aquaculture",
          "opportunist_commensal", "vector")
@@ -54,11 +55,20 @@ PANEL_COLS = ["taxid", "rank", "name", "display_name", "tier",
 MIN_UNIT_K3_ENTROPY = 0.50
 MAX_UNIT_REPEAT_FRAC = 0.30
 
+# A supporting unit counts as an independent locus only if it adds
+# >= this many unseen canonical k-mers (~bp of new sequence). Units
+# re-covering an already-counted locus -- pileup splitting, near-
+# duplicate singletons stranded by the k-mer group caps -- contribute
+# ~0 and cannot inflate the locus count.
+LOCUS_MIN_NEW_BP = 100
+
 STATUS_ORDER = {"CONFIRMED": 0, "GENUS_COMPLEX": 1, "NOVEL_LINEAGE": 2,
                 "PUTATIVE": 3}
 HITS_COLS = ["status", "tier", "brc_priority", "host_group", "rank",
-             "name", "display_name", "taxid", "n_units", "n_reads",
-             "supporting_bp", "seq_abundance", "mean_conf", "max_conf",
+             "name", "display_name", "taxid", "n_units", "n_loci",
+             "n_reads",
+             "supporting_bp", "distinct_bp", "seq_abundance",
+             "mean_conf", "max_conf",
              "median_margin", "mean_p_ood_species", "coding_unit_frac",
              "top_domains", "lineage", "notes"]
 EVID_COLS = ["hit_name", "hit_status", "hit_tier", "unit", "mode",
@@ -621,14 +631,23 @@ def aggregate_hits(assignments: list[tuple], mode: str,
                    putative_margin_tau: float = 1.00) -> tuple[list[dict], list[dict]]:
     """Group per-unit assignments per target -> sample-level hits.
 
-    Locus multiplicity rules: CONFIRMED needs >= min_confirm_units
-    independent units (read modes, plus min_confirm_bp total) or, in
-    contig mode, a single contig >= min_confirm_contig_bp. Below that
-    floor a hit may still be emitted as PUTATIVE when its best unit is
-    highly specific (max_conf >= putative_conf_tau AND median_margin
-    >= putative_margin_tau); otherwise it is dropped as sub-threshold
+    Breadth, not multiplicity: supporting_bp sums (possibly redundant)
+    member bp, but CONFIRMED is decided on distinct_bp -- the union of
+    canonical k-mers across supporting unit seqs -- and n_loci, the
+    count of units contributing >= LOCUS_MIN_NEW_BP unseen k-mers
+    (greedy, largest first). A deep pileup on one locus therefore
+    stays PUTATIVE however it is cut into units, while >=
+    min_confirm_units independent loci totaling >= min_confirm_bp of
+    distinct sequence, or >= min_confirm_contig_bp distinct overall
+    (the single-broad-unit case, mirroring the contig rule), confirm.
+    Verdicts are thus independent of clustering granularity: capped or
+    uncapped clusters, whole or shredded into singletons, cannot
+    create or destroy breadth. Below the floor a hit may still be
+    emitted as PUTATIVE when its best unit is highly specific
+    (max_conf >= putative_conf_tau AND median_margin >=
+    putative_margin_tau); otherwise it is dropped as sub-threshold
     noise. GENUS_COMPLEX / NOVEL_LINEAGE clade hits use the same floor
-    but require max_conf >= 0.85 and >= 2 units instead.
+    but require max_conf >= 0.85 and >= 2 loci instead.
     """
     groups: dict[tuple, list] = {}
     for key, ev in assignments:
@@ -648,15 +667,35 @@ def aggregate_hits(assignments: list[tuple], mode: str,
         max_conf = max(confs)
         med_margin = float(np.median(margins))
 
+        # distinct sequence breadth + independent-locus count: units
+        # are added greedily, largest first; a unit only counts as a
+        # new locus if it contributes >= LOCUS_MIN_NEW_BP previously
+        # unseen canonical k-mers, so pileup-derived duplicates add ~0
+        distinct_km: set = set()
+        n_loci = 0
+        for ev in sorted(evs, key=lambda e: -e.ui.bp):
+            new = 0
+            for sq in ev.ui.seqs:
+                for kid in _kmer_ids(sq).tolist():
+                    if kid not in distinct_km:
+                        distinct_km.add(kid)
+                        new += 1
+            if new >= LOCUS_MIN_NEW_BP:
+                n_loci += 1
+        distinct_bp = len(distinct_km) + 20 if distinct_km else 0
+
         contig_ok = (mode == "contig" and
                      (n_units >= min_confirm_units
                       or bp >= min_confirm_contig_bp))
-        locus_ok = (n_units >= min_confirm_units and bp >= min_confirm_bp)
+        locus_ok = (
+            n_loci >= min_confirm_units
+            and distinct_bp >= min_confirm_bp) \
+            or distinct_bp >= min_confirm_contig_bp
         confirmed = contig_ok or (mode != "contig" and locus_ok)
 
         if etype in ("GENUS_COMPLEX", "NOVEL_LINEAGE"):
             if not confirmed:
-                if max_conf >= 0.85 and n_units >= 2:
+                if max_conf >= 0.85 and n_loci >= 2:
                     status = etype
                 else:
                     continue                 # clade trace = no alarm
@@ -698,8 +737,10 @@ def aggregate_hits(assignments: list[tuple], mode: str,
                                     getattr(target, "name", "")),
             "taxid": getattr(target, "taxid", ""),
             "n_units": n_units,
+            "n_loci": n_loci,
             "n_reads": n_reads if mode != "contig" else "",
             "supporting_bp": bp,
+            "distinct_bp": distinct_bp,
             "seq_abundance": round(w / total_w, 6),
             "mean_conf": round(float(np.mean(confs)), 4),
             "max_conf": round(max_conf, 4),
@@ -842,7 +883,7 @@ def run_screen(model_path, inputs, out_prefix: Path,
                anc_tau: float = 0.25,
                cluster_k: int = 21, cluster_min_shared: int = 2,
                cluster_max_kmer_freq: float = 0.10,
-               cluster_max_reads: int = 64, min_overlap: int = 30,
+               cluster_max_reads: int = 100_000, min_overlap: int = 30,
                pack_below: int = 300, pool_reads: bool = False,
                host_filter=None, host_min_contain: float = 0.5,
                read_block: int = 500_000,

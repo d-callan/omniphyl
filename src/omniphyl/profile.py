@@ -199,10 +199,40 @@ MIN_FREQ_CAP = 8
 # because partial pair order would bias clustering toward read order.
 MAX_GROUP_MEMBERS = 200
 
+# Safety bound on reads per cluster: NOT an evidence parameter. A real
+# pileup locus may legitimately chain thousands of reads; clusters must
+# never be split just because they grew large (downstream `screen`
+# verdicts measure distinct k-mer breadth, not unit count, so cluster
+# granularity cannot affect calls). This cap only protects against
+# pathological connectivity blobs (e.g. adapter-chimeric reads) whose
+# member lists would otherwise be unbounded in RAM.
+CLUSTER_MEMBER_CAP = 100_000
+
+# Distinct member seqs fed to the overlap assembler per cluster -- the
+# actual memory/compute bound. Identical (PCR-duplicate) reads
+# contribute nothing to assembly, and a few hundred distinct seqs tile
+# any realistic pre-contig; extra members still count fully as
+# evidence weight.
+ASSEMBLE_INPUT_MAX = 256
+
+
+def _assembly_input(seqs: list[str], cap: int = ASSEMBLE_INPUT_MAX
+                    ) -> list[str]:
+    """Dedup + bound the member seqs handed to the overlap assembler.
+
+    Deterministic: keeps first occurrences on dedup, then takes an
+    even stride sample over read order so the selection spreads across
+    the locus rather than clipping one end."""
+    uniq = list(dict.fromkeys(seqs))
+    if len(uniq) <= cap:
+        return uniq
+    step = len(uniq) / cap
+    return [uniq[int(i * step)] for i in range(cap)]
+
 
 def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
                   min_shared: int = 2, max_kmer_freq: float = 0.10,
-                  max_cluster_reads: int = 64,
+                  max_cluster_reads: int = CLUSTER_MEMBER_CAP,
                   min_overlap: int = 30,
                   assemble: bool = True
                   ) -> list[tuple[list[str], list[str]]]:
@@ -210,7 +240,9 @@ def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
 
     Union-find over reads sharing >= min_shared canonical k-mers; a
     union is only allowed while the merged cluster stays under
-    max_cluster_reads (bounds memory + transitive chaining). K-mers
+    max_cluster_reads -- a pathological-blob safety bound
+    (CLUSTER_MEMBER_CAP), deliberately set far above any real locus so
+    clusters are never split at pileup depth. K-mers
     occurring in > max_kmer_freq of reads are masked (repeats /
     universal markers would chain unrelated loci); low-complexity
     k-mers are additionally masked by base entropy so homopolymer
@@ -300,8 +332,9 @@ def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
                         [seqs[i] for i in members]))
         else:
             out.append(([ids[i] for i in members],
-                        assemble_cluster([seqs[i] for i in members],
-                                         min_overlap=min_overlap)))
+                        assemble_cluster(
+                            _assembly_input([seqs[i] for i in members]),
+                            min_overlap=min_overlap)))
     return out
 
 
@@ -324,7 +357,7 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                            n_partitions: int = STREAM_PARTS,
                            k: int = 21, min_shared: int = 2,
                            max_kmer_freq: float = 0.10,
-                           max_cluster_reads: int = 64,
+                           max_cluster_reads: int = CLUSTER_MEMBER_CAP,
                            min_overlap: int = 30, assemble: bool = True,
                            verbose: bool = True) -> Iterator:
     """Shared-kmer clustering over streamed reads — same result as
@@ -488,7 +521,7 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                     sqs.append(sq)
             for _cid, (nms, sqs) in by.items():
                 if len(nms) > 1 and assemble:
-                    useqs = assemble_cluster(sqs,
+                    useqs = assemble_cluster(_assembly_input(sqs),
                                              min_overlap=min_overlap)
                 else:
                     useqs = list(sqs)
@@ -680,7 +713,7 @@ def build_units(inputs, mode: str = "auto", reads2=None,
                 window: int = 500, stride: int = 250,
                 cluster_k: int = 21, cluster_min_shared: int = 2,
                 cluster_max_kmer_freq: float = 0.10,
-                cluster_max_reads: int = 64,
+                cluster_max_reads: int = CLUSTER_MEMBER_CAP,
                 min_overlap: int = 30,
                 pack_below: int = 300,
                 pool_reads: bool = False,
@@ -997,7 +1030,7 @@ def run_profile(model_path, inputs, out_prefix: Path,
                 conf_tau: float = 0.5, anc_tau: float = 0.2,
                 cluster_k: int = 21, cluster_min_shared: int = 2,
                 cluster_max_kmer_freq: float = 0.10,
-                cluster_max_reads: int = 64,
+                cluster_max_reads: int = CLUSTER_MEMBER_CAP,
                 min_overlap: int = 30,
                 pack_below: int = 300,
                 domain_threshold: float = 0.5,

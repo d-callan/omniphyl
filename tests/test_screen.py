@@ -513,6 +513,98 @@ def test_build_units_read_blocks():
         assert {u["id"] for u in raw_u} == {r for r, _ in recs}
 
 
+def test_pileup_never_confirms_in_precontig():
+    """A deep pileup on ONE locus is one cluster + ~1 locus of distinct
+    sequence: PUTATIVE at best, never CONFIRMED -- no matter how many
+    reads. Spread markers across distinct seqs still confirm."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        rng = np.random.default_rng(11)
+        mseq = _rand_seq(rng, 500, "TGGCATAGCCTA")
+        seqs = [(f"bg{i}", _rand_seq(rng, 500)) for i in range(200)]
+        seqs += [(f"m{i}", mseq) for i in range(8)]
+        fq = _read_fasta(tmp, "reads.fna", seqs)
+        ckpt = _mk_ckpt(tmp)
+        panel = _mk_panel(tmp)
+        orig = OmniPhylPredictor.predict_sequences
+
+        def fake(self, seqs_in, batch_size=256, virtual_joined=False,
+                 **_kw):
+            return _patch_predict(self).predict_sequences(
+                seqs_in, batch_size=batch_size,
+                virtual_joined=virtual_joined)
+        OmniPhylPredictor.predict_sequences = fake
+        try:
+            rep = run_screen(ckpt, [fq], tmp / "scr", panel=str(panel),
+                             mode="precontig", device="cpu",
+                             verbose=False)
+        finally:
+            OmniPhylPredictor.predict_sequences = orig
+        hits = rep["hits"]
+        assert len(hits) == 1, hits
+        h = hits[0]
+        assert h["name"] == "Bacillus anthracis"
+        # identical reads chain into ONE cluster; distinct breadth is
+        # a single ~500 bp locus -> strong evidence, but not CONFIRMED
+        assert h["n_units"] == 1 and h["n_reads"] == 8, h
+        assert h["distinct_bp"] < 1500
+        assert h["status"] == "PUTATIVE"
+
+        # markers on 4 different seq backgrounds = 4 distinct units
+        # with ~1900 bp distinct -> CONFIRMED even in precontig mode
+        rep2, _ = _run(tmp, 200, ["TGGCATAGCCTA"] * 4,
+                       mode="precontig")
+        h2 = rep2["hits"][0]
+        assert h2["status"] == "CONFIRMED" and h2["n_units"] == 4
+        assert h2["n_loci"] == 4 and h2["distinct_bp"] >= 1500
+
+        # pileup deeper than the k-mer group cap allows edges for
+        # (>10% freq mask + >200-member group skip): reads stay
+        # singletons, but n_loci still sees ONE locus -> PUTATIVE
+        rng = np.random.default_rng(19)
+        seqs3 = [(f"bg{i}", _rand_seq(rng, 500)) for i in range(500)]
+        seqs3 += [(f"m{i}", mseq) for i in range(300)]
+        fq3 = _read_fasta(tmp, "deep.fna", seqs3)
+        OmniPhylPredictor.predict_sequences = fake
+        try:
+            rep3 = run_screen(ckpt, [fq3], tmp / "scr3",
+                              panel=str(panel), mode="precontig",
+                              device="cpu", verbose=False)
+        finally:
+            OmniPhylPredictor.predict_sequences = orig
+        h3 = rep3["hits"][0]
+        assert h3["n_units"] == 300 and h3["n_loci"] == 1, h3
+        assert h3["status"] == "PUTATIVE"
+
+
+def test_assembly_input_bounds_and_dedupes():
+    """_assembly_input collapses PCR duplicates and stride-samples
+    beyond the cap; clustering itself never splits the cluster."""
+    from omniphyl.profile import _assembly_input
+    seqs = ["ACGT" * 125, "TTTT" * 125] + ["AAAA" * 125] * 600
+    out = _assembly_input(seqs)
+    assert len(out) == len(set(out)) <= 256
+    assert _assembly_input(seqs) == out               # deterministic
+    small = ["A" * 100, "C" * 100, "G" * 100]
+    assert _assembly_input(small) == small            # passthrough
+
+    # a 200-read pileup under the k-mer caps (<10% of file, <=200 per
+    # k-mer group) merges into ONE cluster -- the old 64-read cap
+    # would have produced ~4 units here
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        rng = np.random.default_rng(13)
+        mseq = _rand_seq(rng, 500)
+        seqs = [(f"bg{i}", _rand_seq(rng, 500)) for i in range(2100)]
+        seqs += [(f"p{i}", mseq) for i in range(200)]
+        fq = _read_fasta(tmp, "p.fna", seqs)
+        units, st = build_units([fq], mode="precontig",
+                                read_block=2000, verbose=False)
+        pile = [u for u in units
+                if any(m.startswith("p") for m in u["members"])]
+        assert len(pile) == 1 and len(pile[0]["members"]) == 200
+
+
 def test_spike_in_confirmed_putative_suppressed():
     """Invariant 3: 4 pathogen reads in 200 background -> CONFIRMED +
     CRITICAL; 1 strong read -> PUTATIVE; 1 weak-margin read -> CLEAR."""

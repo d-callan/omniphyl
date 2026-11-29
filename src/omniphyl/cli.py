@@ -124,8 +124,14 @@ def _common_unit_args(ap):
     cl.add_argument("--cluster-k", type=int, default=21)
     cl.add_argument("--cluster-min-shared", type=int, default=2)
     cl.add_argument("--cluster-max-kmer-freq", type=float, default=0.10)
-    cl.add_argument("--cluster-max-reads", type=int, default=64,
-                    help="max reads per pre-contig cluster")
+    cl.add_argument("--cluster-max-reads", type=int, default=100_000,
+                    help="safety bound on reads per cluster "
+                         "(default: 100000). Deliberately far above "
+                         "any real pileup locus: clusters are never "
+                         "split at depth, and hit verdicts use "
+                         "distinct k-mer breadth so this cannot "
+                         "affect results -- it only guards RAM "
+                         "against pathological connectivity blobs")
     cl.add_argument("--min-overlap", type=int, default=30,
                     help="min suffix-prefix overlap for unitig merge")
     cl.add_argument("--pack-below", type=int, default=300,
