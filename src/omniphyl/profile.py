@@ -19,6 +19,7 @@ for units the model believes are coding.
 """
 from __future__ import annotations
 
+import gzip
 import heapq
 import json
 import shutil
@@ -381,7 +382,7 @@ def _emit_to_parts(pair: np.ndarray, pfs) -> None:
     st = np.flatnonzero(np.r_[True, ps[1:] != ps[:-1]])
     en = np.r_[st[1:], len(ps)]
     for s_, e_ in zip(st.tolist(), en.tolist()):
-        pr[s_:e_].tofile(pfs[int(ps[s_])])
+        pfs[int(ps[s_])].write(pr[s_:e_].tobytes())
 
 
 def cluster_reads_streamed(inputs, reads2=None, workdir=None,
@@ -476,7 +477,10 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
             for p in range(n_partitions)
             if (tmp / f"kp{p}.bin").exists())
 
-        pfs2 = [open(tmp / f"pp{p}.bin", "wb")
+        # gzip partition streams: pileup pair IDs repeat heavily, so
+        # level-1 deflate bounds working-dir disk by a large factor
+        pfs2 = [gzip.open(tmp / f"pp{p}.bin.gz", "wb",
+                          compresslevel=1)
                 for p in range(PAIR_PARTS)]
         for p in range(n_partitions):
             fp = tmp / f"kp{p}.bin"
@@ -528,9 +532,9 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
         # exact edge counts, one pair partition resident at a time
         ep_l, ec_l = [], []
         for p in range(PAIR_PARTS):
-            fp = tmp / f"pp{p}.bin"
-            arr = np.fromfile(fp, dtype=np.uint64) if fp.exists() \
-                else np.empty(0, dtype=np.uint64)
+            fp = tmp / f"pp{p}.bin.gz"
+            buf = gzip.open(fp, "rb").read() if fp.exists() else b""
+            arr = np.frombuffer(buf, dtype=np.uint64)
             if arr.size:
                 u, c = np.unique(arr, return_counts=True)
                 sel2 = c >= min_shared

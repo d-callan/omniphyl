@@ -152,23 +152,36 @@ def mounted(name: str) -> Path | None:
 
 
 def capped_pair(run: str, u1: str, u2: str) -> tuple[Path, Path]:
-    """Return capped mate paths for `run`: mounted prep-kernel output
-    if present (and the run's cap fits inside the 3M prefix), else
+    """Return capped mate paths for `run`: mounted effective-cap
+    output (prep kernel or bench-fastqs dataset) if present, else
     download + local cap at the run's effective cap."""
     cap = CAP_OVERRIDES.get(run, CAP_PAIRS)
-    if cap is not None and cap <= CAP_PAIRS:
-        m1, m2 = (mounted(f"{run}_{mate}.cap.fastq.gz")
-                  for mate in "12")
-        if m1 is not None and m2 is not None:
-            return m1, m2
+    tag = "" if cap == CAP_PAIRS else f"_{cap or 'all'}"
+    # prep kernel emits the effective cap per run with the same tag
+    # convention -- any cap resolves from mounted data if it exists
+    m1, m2 = (mounted(f"{run}_{mate}.cap{tag}.fastq.gz")
+              for mate in "12")
+    if m1 is not None and m2 is not None:
+        return m1, m2
     fq1, fq2 = FQDIR / f"{run}_1.fastq.gz", FQDIR / f"{run}_2.fastq.gz"
     dl(u1, fq1)
     dl(u2, fq2)
-    tag = "" if cap == CAP_PAIRS else f"_{cap or 'all'}"
-    return (cap_fastq(fq1, FQDIR / f"{run}_1.cap{tag}.fastq.gz",
-                      max_pairs=cap),
-            cap_fastq(fq2, FQDIR / f"{run}_2.cap{tag}.fastq.gz",
-                      max_pairs=cap))
+    c1 = cap_fastq(fq1, FQDIR / f"{run}_1.cap{tag}.fastq.gz",
+                   max_pairs=cap)
+    c2 = cap_fastq(fq2, FQDIR / f"{run}_2.cap{tag}.fastq.gz",
+                   max_pairs=cap)
+    fq1.unlink(missing_ok=True)          # raw mates no longer
+    fq2.unlink(missing_ok=True)          # needed -- disk hygiene
+    return c1, c2
+
+
+def drop_local(p: Path) -> None:
+    """Remove a working-dir FASTQ copy once finished (mounted
+    /kaggle/input files are read-only, so unlink fails silently)."""
+    try:
+        p.unlink()
+    except OSError:
+        pass
 
 
 def run_screen(fq1: Path, fq2: Path, pref: Path,
@@ -215,6 +228,8 @@ for t in csv.DictReader(open(TRUTH), delimiter="\t"):
     fq1c, fq2c = capped_pair(run, u1, u2)
     pref = OUTDIR / run
     run_screen(fq1c, fq2c, pref)
+    drop_local(fq1c)
+    drop_local(fq2c)
 
     hits = read_rows(Path(str(pref) + ".hits.tsv"))
     inds = read_rows(Path(str(pref) + ".indicators.tsv"))
