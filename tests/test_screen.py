@@ -513,6 +513,43 @@ def test_build_units_read_blocks():
         assert {u["id"] for u in raw_u} == {r for r, _ in recs}
 
 
+def test_streamed_clustering_matches_inmemory():
+    """cluster_reads_streamed's sketch+unique edge path must yield the
+    same connected components as the in-memory dict path on the same
+    reads (planted shared loci, a transitive chain, singletons) -- the
+    pair-emission math has no oracle at scale, so parity on a small
+    case is the regression net."""
+    from omniphyl.profile import cluster_reads, cluster_reads_streamed
+    rng = np.random.default_rng(23)
+    loci = [_rand_seq(rng, 80) for _ in range(3)]
+
+    def wloc(*ls):
+        return "".join(ls) + _rand_seq(rng, 40)
+
+    recs = [("a", wloc(loci[0])),
+            ("b", wloc(loci[0])),                # a-b share locus 0
+            ("c", wloc(loci[1])),
+            ("d", wloc(loci[1], loci[2])),
+            ("e", wloc(loci[2])),                # c-d-e chain via d
+            ("s1", _rand_seq(rng, 150)),
+            ("s2", _rand_seq(rng, 150)),
+            ("s3", _rand_seq(rng, 150))]
+    ids = [r for r, _ in recs]
+    seqs = [s for _, s in recs]
+    imem = cluster_reads(ids, seqs, assemble=False)
+    with tempfile.TemporaryDirectory() as td:
+        fq = _read_fasta(Path(td), "r.fna", recs)
+        strm = list(cluster_reads_streamed(
+            [fq], read_block=len(recs), assemble=False, verbose=False))
+
+    def part(groups):
+        return sorted(tuple(sorted(m)) for m, *_ in groups)
+
+    assert part(strm) == part(imem)
+    assert part(strm) == [("a", "b"), ("c", "d", "e"),
+                          ("s1",), ("s2",), ("s3",)]
+
+
 def test_pileup_never_confirms_in_precontig():
     """A deep pileup on ONE locus is one cluster + ~1 locus of distinct
     sequence: PUTATIVE at best, never CONFIRMED -- no matter how many

@@ -11,5 +11,7 @@
     "daniellecallan/omniphyl-v6-ckpts"
   ],
   "competition_sources": [],
-  "kernel_sources": []
+  "kernel_sources": [
+    "daniellecallan/omniphyl-integrate-fastq-prep"
+  ]
 }

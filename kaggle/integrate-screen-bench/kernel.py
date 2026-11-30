@@ -123,6 +123,26 @@ def cap_fastq(src: Path, dest: Path, max_pairs: int | None = CAP_PAIRS
     return dest
 
 
+def mounted(name: str) -> Path | None:
+    """Find `name` under /kaggle/input (e.g. the fastq-prep kernel's
+    capped FASTQs mounted via kernel_sources)."""
+    hits = sorted(glob.glob(f"/kaggle/input/**/{name}", recursive=True))
+    return Path(hits[0]) if hits else None
+
+
+def capped_pair(run: str, u1: str, u2: str) -> tuple[Path, Path]:
+    """Return capped mate paths for `run`: mounted prep-kernel output
+    if present, else download + local cap."""
+    m1, m2 = (mounted(f"{run}_{mate}.cap.fastq.gz") for mate in "12")
+    if m1 is not None and m2 is not None:
+        return m1, m2
+    fq1, fq2 = FQDIR / f"{run}_1.fastq.gz", FQDIR / f"{run}_2.fastq.gz"
+    dl(u1, fq1)
+    dl(u2, fq2)
+    return (cap_fastq(fq1, FQDIR / f"{run}_1.cap.fastq.gz"),
+            cap_fastq(fq2, FQDIR / f"{run}_2.cap.fastq.gz"))
+
+
 def run_screen(fq1: Path, fq2: Path, pref: Path,
                extra: list[str] | None = None) -> None:
     if Path(str(pref) + ".report.json").exists():
@@ -157,15 +177,14 @@ def match(rows: list[dict], taxon: str) -> tuple[str, str]:
 
 
 report_rows = []
+urls = {}
 for t in csv.DictReader(open(TRUTH), delimiter="\t"):
     run, exp, exp_tab = t["run_accession"], t["expected_taxon"], t["expected_table"]
     u1, u2 = t["fastq_ftp"].split(";")
-    fq1, fq2 = FQDIR / f"{run}_1.fastq.gz", FQDIR / f"{run}_2.fastq.gz"
+    urls[run] = (u1, u2)
     print(f"== {run} ({t['study_id']}, {t['library_source']}, "
           f"expect {exp} in {exp_tab})", flush=True)
-    dl(u1, fq1); dl(u2, fq2)
-    fq1c = cap_fastq(fq1, FQDIR / f"{run}_1.cap.fastq.gz")
-    fq2c = cap_fastq(fq2, FQDIR / f"{run}_2.cap.fastq.gz")
+    fq1c, fq2c = capped_pair(run, u1, u2)
     pref = OUTDIR / run
     run_screen(fq1c, fq2c, pref)
 
@@ -221,9 +240,8 @@ for t in csv.DictReader(open(TRUTH), delimiter="\t"):
 # granularity can still move a call.
 SWEEP_RUN = "ERR11474975"
 pref_old = OUTDIR / f"{SWEEP_RUN}_cap64"
-run_screen(FQDIR / f"{SWEEP_RUN}_1.cap.fastq.gz",
-           FQDIR / f"{SWEEP_RUN}_2.cap.fastq.gz", pref_old,
-           extra=["--cluster-max-reads", "64"])
+fq1c, fq2c = capped_pair(SWEEP_RUN, *urls[SWEEP_RUN])
+run_screen(fq1c, fq2c, pref_old, extra=["--cluster-max-reads", "64"])
 base = {(h["name"], h["status"])
         for h in read_rows(Path(str(OUTDIR / SWEEP_RUN) + ".hits.tsv"))}
 old = {(h["name"], h["status"])

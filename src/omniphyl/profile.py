@@ -182,6 +182,15 @@ def _kmer_base_entropy(kid: int, k: int = 21) -> float:
     return h
 
 
+def _kmer_base_entropy_arr(kids: np.ndarray, k: int = 21) -> np.ndarray:
+    """Vectorized `_kmer_base_entropy` over an int64 k-mer-id array."""
+    u = kids.astype(np.uint64)
+    digs = (u[:, None]
+            >> np.arange(0, 2 * k, 2, dtype=np.uint64)[None, :]) & 3
+    cnt = np.stack([(digs == b).sum(1) for b in range(4)], 1) / k
+    return -(cnt * np.log2(np.where(cnt > 0, cnt, 1.0))).sum(1)
+
+
 # k-mers below this per-base entropy never seed a shared-kmer edge;
 # ~8 bits total across a 21-mer masks homopolymers and short-period
 # runs while keeping ordinary genomic k-mers (~1.7-2.0 bits/base).
@@ -284,8 +293,7 @@ def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
         ends = np.r_[starts[1:], len(km)]
         # per-kmer base entropy mask: decode the k-mer id once per
         # distinct group (groups surviving the caps are small)
-        ent = np.array([_kmer_base_entropy(int(km[s]), k)
-                        for s in starts])
+        ent = _kmer_base_entropy_arr(km[starts], k)
         del km
         # groups > MAX_GROUP_MEMBERS are combinatorially skipped (the
         # edge dict is O(m^2) per k-mer; near-cap groups at metagenome
@@ -297,8 +305,13 @@ def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
                 continue
             mem = rd[st:en]
             for a_i in range(m):
+                ia = int(mem[a_i])
                 for b_i in range(a_i + 1, m):
-                    shared[(int(mem[a_i]), int(mem[b_i]))] += 1
+                    ib = int(mem[b_i])
+                    # canonical orientation: within-group read order is
+                    # arbitrary (unstable sort), so unordered pairs
+                    # must not split their count across (i,j)/(j,i)
+                    shared[(ia, ib) if ia < ib else (ib, ia)] += 1
 
     parent = list(range(n))
     size = [1] * n                     # cluster READ count
@@ -309,7 +322,8 @@ def cluster_reads(ids: list[str], seqs: list[str], k: int = 21,
             x = parent[x]
         return x
 
-    for (i, j), cnt in sorted(shared.items(), key=lambda x: -x[1]):
+    for (i, j), cnt in sorted(shared.items(),
+                              key=lambda kv: (-kv[1], kv[0])):
         if cnt < min_shared:
             continue
         ri_, rj_ = find(i), find(j)
@@ -348,6 +362,9 @@ _PAIR_DT = np.dtype([("k", "<i8"), ("r", "<i4")])
 STREAM_PARTS = 64
 # cluster-member seq buckets on the gather pass
 STREAM_BUCKETS = 64
+# Pair-ordinal chunk for vectorized edge emission: ~64 M pairs is
+# ~512 MB of u64 per chunk -- the peak transient of the edge passes.
+PAIR_CHUNK = 64 << 20
 
 
 def cluster_reads_streamed(inputs, reads2=None, workdir=None,
@@ -368,22 +385,25 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
     unique canonical k-mers as (kmer, read_idx) records to one of
     n_partitions disk files hashed by k-mer — same k-mer -> same
     partition, so k-mer groups are complete within a partition. Pass 2
-    sorts each partition once and folds passing k-mer groups into a
-    GLOBAL edge-count dict + union-find over all reads (the canonical
-    (-count, pair) edge order makes ties resolve identically to the
-    in-memory path). Pass 3 streams reads again with the same masking:
-    reads outside any multi-member cluster are yielded immediately as
-    singleton groups; clustered members are bucketed by cluster id on
-    disk, then grouped and assembled per bucket.
+    vectorized-emits all C(m,2) canonical read pairs of each passing
+    k-mer group TWICE: a counting sketch first (saturating u8 cells,
+    ~128 cells/read, fixed size) marks pair candidates reaching
+    min_shared, then a re-scan retains only candidates and np.unique
+    produces exact counts. Sketch collisions can only over-retain
+    (resolved exactly), never drop a true edge. Union-find then runs
+    in the canonical (-count, pair) order, identical to the in-memory
+    path. Pass 3 streams reads again: reads outside any multi-member
+    cluster are yielded immediately as singletons; clustered members
+    are bucketed by cluster id on disk, then assembled per bucket.
+
+    RAM is bounded at ~one read block + one partition + the sketch +
+    retained qualified pairs — no per-pair Python dict (the v2 kernel
+    OOM'd when the dict held hundreds of millions of pairs).
 
     Yields (member_ids, useqs, member_bp) tuples in a deterministic but
     different order than cluster_reads (singletons first, in read
     order, then assembled clusters bucket by bucket). stats receives
     n_raw, raw_bp, n_masked, masked_bp, n_reads, n_pairs, n_clusters.
-
-    Known residual: the shared-edge dict is global in RAM — the same
-    bound the in-memory path already had (mitigated by the group-member
-    cap), not a new one.
     """
     if stats is None:
         stats = {}
@@ -423,34 +443,101 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                   "reads")
         n = rid
 
-        # ---- pass 2: per-partition k-mer groups -> global edge counts
-        shared: dict[tuple[int, int], int] = defaultdict(int)
+        # ---- pass 2: k-mer groups -> shared-kmer edge counts.
+        # A per-pair dict is O(distinct pairs) in RAM -- hundreds of
+        # millions of entries on deep metagenomes -> OOM (kernel v2
+        # SIGKILL'd on the RNA run). Two bounded-RAM scans of the same
+        # partitions instead.
         cap = max(MIN_FREQ_CAP, int(max_kmer_freq * n))
-        for p in range(n_partitions):
-            fp = tmp / f"kp{p}.bin"
-            a = np.fromfile(fp, dtype=_PAIR_DT) if fp.exists() \
-                else np.empty(0, dtype=_PAIR_DT)
-            if not a.size:
-                continue
-            a = a[np.argsort(a["k"])]
-            ks, rs = a["k"], a["r"]
-            starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]])
-            ends = np.r_[starts[1:], len(ks)]
-            for st, en in zip(starts.tolist(), ends.tolist()):
-                m = en - st
-                if (m < 2 or m > cap or m > MAX_GROUP_MEMBERS or
-                        _kmer_base_entropy(int(ks[st]), k)
-                        < KMER_MIN_ENTROPY):
-                    continue
-                mem = rs[st:en]
-                for ai in range(m):
-                    ia = int(mem[ai])
-                    for bi in range(ai + 1, m):
-                        shared[(ia, int(mem[bi]))] += 1
         stats["n_pairs"] = sum(
             (tmp / f"kp{p}.bin").stat().st_size // _PAIR_DT.itemsize
             for p in range(n_partitions)
             if (tmp / f"kp{p}.bin").exists())
+
+        # sketch cells ~128x read count, clamped to [2^20, 2^32] u8.
+        # A cell holds the saturating number of pair emissions hashing
+        # to it; >= min_shared means the pair is a union candidate.
+        sk_bits = max(20, min(32,
+                              7 + int(np.ceil(np.log2(max(n, 1))))))
+        sketch = np.zeros(1 << sk_bits, dtype=np.uint8)
+
+        def _scan_pairs(kept: list | None):
+            """One vectorized scan of the k-mer partitions emitting
+            canonical (min<<32|max) read pairs for every passing
+            k-mer group. kept=None counts emissions into `sketch`;
+            kept=list appends (pairs, counts) uniqued per chunk for
+            pairs the sketch credits with >= min_shared emissions."""
+            for p in range(n_partitions):
+                fp = tmp / f"kp{p}.bin"
+                a = np.fromfile(fp, dtype=_PAIR_DT) if fp.exists() \
+                    else np.empty(0, dtype=_PAIR_DT)
+                if not a.size:
+                    continue
+                a.sort(order="k")
+                ks, rs = a["k"], a["r"]
+                starts = np.flatnonzero(
+                    np.r_[True, ks[1:] != ks[:-1]])
+                ends = np.r_[starts[1:], len(ks)]
+                m = ends - starts
+                ent = _kmer_base_entropy_arr(ks[starts], k)
+                sel = ((m >= 2) & (m <= cap)
+                       & (m <= MAX_GROUP_MEMBERS)
+                       & (ent >= KMER_MIN_ENTROPY))
+                st_k = starts[sel]
+                m_k = m[sel].astype(np.int64)
+                del a, ks, starts, ends, m, ent, sel
+                if not len(m_k):
+                    continue
+                # pair ordinal t -> (group, within-group triangle
+                # index q) -> member indices (a_i, b_i): flat
+                # vectorized all-pairs emission, no per-group loop
+                pc = m_k * (m_k - 1) // 2
+                off = np.zeros(len(pc) + 1, np.int64)
+                np.cumsum(pc, out=off[1:])
+                tot = int(off[-1])
+                for c0 in range(0, tot, PAIR_CHUNK):
+                    t = np.arange(c0, min(c0 + PAIR_CHUNK, tot))
+                    gi = np.searchsorted(off[1:], t, side="right")
+                    q = t - off[gi]
+                    dm1 = 2 * m_k[gi] - 1
+                    a_i = ((dm1 - np.sqrt(dm1 * dm1 - 8 * q)) / 2
+                           ).astype(np.int64)
+                    b_i = a_i + 1 + q - (a_i * (dm1 - a_i)) // 2
+                    base = st_k[gi]
+                    pa = rs[base + a_i].astype(np.uint64)
+                    pb = rs[base + b_i].astype(np.uint64)
+                    pair = (np.minimum(pa, pb) << 32) | np.maximum(pa, pb)
+                    if kept is None:
+                        u_idx, inv = np.unique(pair % sketch.size,
+                                               return_inverse=True)
+                        w = np.bincount(inv, minlength=u_idx.size
+                                        ).astype(np.uint16)
+                        sketch[u_idx] = np.minimum(
+                            sketch[u_idx].astype(np.uint16) + w, 255)
+                    else:
+                        ok = sketch[pair % sketch.size] >= min_shared
+                        if ok.any():
+                            kept.append(np.unique(pair[ok],
+                                                  return_counts=True))
+                del rs
+
+        _scan_pairs(None)              # pass A: sketch emission counts
+        kept: list = []
+        _scan_pairs(kept)              # pass B: retain candidates
+        del sketch
+        if kept:
+            ep = np.concatenate([u for u, _c in kept])
+            ew = np.concatenate([c for _u, c in kept])
+            eup, inv = np.unique(ep, return_inverse=True)
+            ec = np.bincount(inv, weights=ew.astype(np.float64),
+                             minlength=eup.size).astype(np.int64)
+            sel2 = ec >= min_shared
+            ep, ec = eup[sel2], ec[sel2]
+            del eup, ew, inv, sel2
+        else:
+            ep = np.empty(0, np.uint64)
+            ec = np.empty(0, np.int64)
+        del kept
 
         # ---- union-find over ALL reads (identical to cluster_reads)
         parent = array("i", range(n))
@@ -462,31 +549,29 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                 x = parent[x]
             return x
 
-        for (i, j), cnt in sorted(shared.items(),
-                                  key=lambda kv: (-kv[1], kv[0])):
-            if cnt < min_shared:
-                continue
+        # canonical (-count, packed-pair) order: packed u64 ordering
+        # is the same (i,j) lexicographic order as the tuple keys
+        for e in ep[np.lexsort((ep, -ec))]:
+            i, j = int(e >> 32), int(e & np.uint64(0xFFFFFFFF))
             ri_, rj_ = find(i), find(j)
             if ri_ == rj_ or size[ri_] + size[rj_] > max_cluster_reads:
                 continue
             parent[rj_] = ri_
             size[ri_] += size[rj_]
 
-        touched = set()
-        for i, j in shared:
-            touched.add(i)
-            touched.add(j)
-        del shared
-
         # rid -> cluster id for reads in multi-member clusters
         rid2cid = array("i", [-1] * n)
         cid_of = {}
-        for i in touched:
-            r = find(i)
-            if size[r] > 1:
-                if r not in cid_of:
-                    cid_of[r] = len(cid_of)
-                rid2cid[i] = cid_of[r]
+        if ep.size:
+            ends_ = np.unique(np.concatenate(
+                [ep >> np.uint64(32), ep & np.uint64(0xFFFFFFFF)]))
+            for i in ends_.tolist():
+                r = find(i)
+                if size[r] > 1:
+                    if r not in cid_of:
+                        cid_of[r] = len(cid_of)
+                    rid2cid[i] = cid_of[r]
+        del ep, ec
         stats["n_clusters"] = len(cid_of)
 
         # ---- pass 3: re-stream reads; singletons yield, members bucket
