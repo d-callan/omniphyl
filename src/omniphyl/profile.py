@@ -362,9 +362,26 @@ _PAIR_DT = np.dtype([("k", "<i8"), ("r", "<i4")])
 STREAM_PARTS = 64
 # cluster-member seq buckets on the gather pass
 STREAM_BUCKETS = 64
-# Pair-ordinal chunk for vectorized edge emission: ~64 M pairs is
-# ~512 MB of u64 per chunk -- the peak transient of the edge passes.
-PAIR_CHUNK = 64 << 20
+# pair hash partitions: every emission of a pair lands in the same
+# file, so per-partition np.unique gives exact global shared counts
+PAIR_PARTS = 256
+# Pair-ordinal chunk for vectorized edge emission: ~16 M pairs keeps
+# the int64 transient arrays (t/gi/q/a_i/b_i/pair/parts/order) at
+# ~1.4 GB per chunk -- the peak transient of the edge pass.
+PAIR_CHUNK = 16 << 20
+
+
+def _emit_to_parts(pair: np.ndarray, pfs) -> None:
+    """Append canonical packed-pair u64s to pair-hash partition
+    files. Partitions by high^low word so identical pairs always land
+    in the same file."""
+    parts = ((pair >> np.uint64(32)) ^ pair) % PAIR_PARTS
+    order = np.argsort(parts, kind="stable")
+    ps, pr = parts[order], pair[order]
+    st = np.flatnonzero(np.r_[True, ps[1:] != ps[:-1]])
+    en = np.r_[st[1:], len(ps)]
+    for s_, e_ in zip(st.tolist(), en.tolist()):
+        pr[s_:e_].tofile(pfs[int(ps[s_])])
 
 
 def cluster_reads_streamed(inputs, reads2=None, workdir=None,
@@ -379,26 +396,30 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                            verbose: bool = True) -> Iterator:
     """Shared-kmer clustering over streamed reads — same result as
     cluster_reads on the full input, but memory stays bounded at
-    ~one read block + one k-mer partition + the edge dict.
+    ~one read block + one k-mer partition + one pair partition.
 
     Pass 1 streams reads (masking per block) and appends each read's
     unique canonical k-mers as (kmer, read_idx) records to one of
     n_partitions disk files hashed by k-mer — same k-mer -> same
     partition, so k-mer groups are complete within a partition. Pass 2
-    vectorized-emits all C(m,2) canonical read pairs of each passing
-    k-mer group TWICE: a counting sketch first (saturating u8 cells,
-    ~128 cells/read, fixed size) marks pair candidates reaching
-    min_shared, then a re-scan retains only candidates and np.unique
-    produces exact counts. Sketch collisions can only over-retain
-    (resolved exactly), never drop a true edge. Union-find then runs
-    in the canonical (-count, pair) order, identical to the in-memory
-    path. Pass 3 streams reads again: reads outside any multi-member
-    cluster are yielded immediately as singletons; clustered members
-    are bucketed by cluster id on disk, then assembled per bucket.
+    scans each k-mer partition and vectorized-emits all C(m,2)
+    canonical read pairs of each passing group, appending each pair
+    to one of PAIR_PARTS disk files hashed by the pair id — identical
+    pairs always land in the same file, so per-partition np.unique
+    yields exact global shared-kmer counts with only one pair
+    partition resident in RAM. Union-find then runs in the canonical
+    (-count, pair) order, identical to the in-memory path. Pass 3
+    streams reads again: reads outside any multi-member cluster are
+    yielded immediately as singletons; clustered members are bucketed
+    by cluster id on disk, then assembled per bucket.
 
-    RAM is bounded at ~one read block + one partition + the sketch +
-    retained qualified pairs — no per-pair Python dict (the v2 kernel
-    OOM'd when the dict held hundreds of millions of pairs).
+    RAM is bounded at ~one read block + one partition + one emission
+    chunk + one pair partition + the qualified-edge arrays — no
+    per-pair Python dict (v2/v3/v4 OOM'd on the RNA run when pair
+    counts for deep coverage were materialized at full scale in RAM).
+    Disk usage grows by ~8 B per pair emission, bounded by
+    MAX_GROUP_MEMBERS per group; consumed k-mer partitions are
+    deleted as they are read.
 
     Yields (member_ids, useqs, member_bp) tuples in a deterministic but
     different order than cluster_reads (singletons first, in read
@@ -445,99 +466,86 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
 
         # ---- pass 2: k-mer groups -> shared-kmer edge counts.
         # A per-pair dict is O(distinct pairs) in RAM -- hundreds of
-        # millions of entries on deep metagenomes -> OOM (kernel v2
-        # SIGKILL'd on the RNA run). Two bounded-RAM scans of the same
-        # partitions instead.
+        # millions of entries on deep metagenomes -> OOM (the v2-v4
+        # kernels SIGKILL'd on the RNA run). Pairs are emitted once
+        # and hash-partitioned to disk; counting is then exact and
+        # partition-local.
         cap = max(MIN_FREQ_CAP, int(max_kmer_freq * n))
         stats["n_pairs"] = sum(
             (tmp / f"kp{p}.bin").stat().st_size // _PAIR_DT.itemsize
             for p in range(n_partitions)
             if (tmp / f"kp{p}.bin").exists())
 
-        # sketch cells ~128x read count, clamped to [2^20, 2^32] u8.
-        # A cell holds the saturating number of pair emissions hashing
-        # to it; >= min_shared means the pair is a union candidate.
-        sk_bits = max(20, min(32,
-                              7 + int(np.ceil(np.log2(max(n, 1))))))
-        sketch = np.zeros(1 << sk_bits, dtype=np.uint8)
-
-        def _scan_pairs(kept: list | None):
-            """One vectorized scan of the k-mer partitions emitting
-            canonical (min<<32|max) read pairs for every passing
-            k-mer group. kept=None counts emissions into `sketch`;
-            kept=list appends (pairs, counts) uniqued per chunk for
-            pairs the sketch credits with >= min_shared emissions."""
-            for p in range(n_partitions):
-                fp = tmp / f"kp{p}.bin"
-                a = np.fromfile(fp, dtype=_PAIR_DT) if fp.exists() \
-                    else np.empty(0, dtype=_PAIR_DT)
-                if not a.size:
-                    continue
-                a.sort(order="k")
-                ks, rs = a["k"], a["r"]
-                starts = np.flatnonzero(
-                    np.r_[True, ks[1:] != ks[:-1]])
-                ends = np.r_[starts[1:], len(ks)]
-                m = ends - starts
-                ent = _kmer_base_entropy_arr(ks[starts], k)
-                sel = ((m >= 2) & (m <= cap)
-                       & (m <= MAX_GROUP_MEMBERS)
-                       & (ent >= KMER_MIN_ENTROPY))
-                st_k = starts[sel]
-                m_k = m[sel].astype(np.int64)
-                del a, ks, starts, ends, m, ent, sel
-                if not len(m_k):
-                    continue
-                # pair ordinal t -> (group, within-group triangle
-                # index q) -> member indices (a_i, b_i): flat
-                # vectorized all-pairs emission, no per-group loop
-                pc = m_k * (m_k - 1) // 2
-                off = np.zeros(len(pc) + 1, np.int64)
-                np.cumsum(pc, out=off[1:])
-                tot = int(off[-1])
-                for c0 in range(0, tot, PAIR_CHUNK):
-                    t = np.arange(c0, min(c0 + PAIR_CHUNK, tot))
-                    gi = np.searchsorted(off[1:], t, side="right")
-                    q = t - off[gi]
-                    dm1 = 2 * m_k[gi] - 1
-                    a_i = ((dm1 - np.sqrt(dm1 * dm1 - 8 * q)) / 2
-                           ).astype(np.int64)
-                    b_i = a_i + 1 + q - (a_i * (dm1 - a_i)) // 2
-                    base = st_k[gi]
-                    pa = rs[base + a_i].astype(np.uint64)
-                    pb = rs[base + b_i].astype(np.uint64)
-                    pair = (np.minimum(pa, pb) << 32) | np.maximum(pa, pb)
-                    if kept is None:
-                        u_idx, inv = np.unique(pair % sketch.size,
-                                               return_inverse=True)
-                        w = np.bincount(inv, minlength=u_idx.size
-                                        ).astype(np.uint16)
-                        sketch[u_idx] = np.minimum(
-                            sketch[u_idx].astype(np.uint16) + w, 255)
-                    else:
-                        ok = sketch[pair % sketch.size] >= min_shared
-                        if ok.any():
-                            kept.append(np.unique(pair[ok],
-                                                  return_counts=True))
+        pfs2 = [open(tmp / f"pp{p}.bin", "wb")
+                for p in range(PAIR_PARTS)]
+        for p in range(n_partitions):
+            fp = tmp / f"kp{p}.bin"
+            a = np.fromfile(fp, dtype=_PAIR_DT) if fp.exists() \
+                else np.empty(0, dtype=_PAIR_DT)
+            if not a.size:
+                continue
+            a.sort(order="k")
+            ks, rs = a["k"], a["r"]
+            starts = np.flatnonzero(
+                np.r_[True, ks[1:] != ks[:-1]])
+            ends = np.r_[starts[1:], len(ks)]
+            m = ends - starts
+            ent = _kmer_base_entropy_arr(ks[starts], k)
+            sel = ((m >= 2) & (m <= cap)
+                   & (m <= MAX_GROUP_MEMBERS)
+                   & (ent >= KMER_MIN_ENTROPY))
+            st_k = starts[sel]
+            m_k = m[sel].astype(np.int64)
+            del a, ks, starts, ends, m, ent, sel
+            fp.unlink(missing_ok=True)     # partition consumed
+            if not len(m_k):
                 del rs
+                continue
+            # pair ordinal t -> (group, within-group triangle index
+            # q) -> member indices (a_i, b_i): flat vectorized
+            # all-pairs emission, no per-group loop
+            pc = m_k * (m_k - 1) // 2
+            off = np.zeros(len(pc) + 1, np.int64)
+            np.cumsum(pc, out=off[1:])
+            tot = int(off[-1])
+            for c0 in range(0, tot, PAIR_CHUNK):
+                t = np.arange(c0, min(c0 + PAIR_CHUNK, tot))
+                gi = np.searchsorted(off[1:], t, side="right")
+                q = t - off[gi]
+                dm1 = 2 * m_k[gi] - 1
+                a_i = ((dm1 - np.sqrt(dm1 * dm1 - 8 * q)) / 2
+                       ).astype(np.int64)
+                b_i = a_i + 1 + q - (a_i * (dm1 - a_i)) // 2
+                base = st_k[gi]
+                pa = rs[base + a_i].astype(np.uint64)
+                pb = rs[base + b_i].astype(np.uint64)
+                pair = (np.minimum(pa, pb) << 32) | np.maximum(pa, pb)
+                _emit_to_parts(pair, pfs2)
+            del rs
+        for f in pfs2:
+            f.close()
 
-        _scan_pairs(None)              # pass A: sketch emission counts
-        kept: list = []
-        _scan_pairs(kept)              # pass B: retain candidates
-        del sketch
-        if kept:
-            ep = np.concatenate([u for u, _c in kept])
-            ew = np.concatenate([c for _u, c in kept])
-            eup, inv = np.unique(ep, return_inverse=True)
-            ec = np.bincount(inv, weights=ew.astype(np.float64),
-                             minlength=eup.size).astype(np.int64)
-            sel2 = ec >= min_shared
-            ep, ec = eup[sel2], ec[sel2]
-            del eup, ew, inv, sel2
+        # exact edge counts, one pair partition resident at a time
+        ep_l, ec_l = [], []
+        for p in range(PAIR_PARTS):
+            fp = tmp / f"pp{p}.bin"
+            arr = np.fromfile(fp, dtype=np.uint64) if fp.exists() \
+                else np.empty(0, dtype=np.uint64)
+            if arr.size:
+                u, c = np.unique(arr, return_counts=True)
+                sel2 = c >= min_shared
+                if sel2.any():
+                    ep_l.append(u[sel2])
+                    ec_l.append(c[sel2].astype(np.int64))
+            fp.unlink(missing_ok=True)
+            del arr
+        if ep_l:
+            ep = np.concatenate(ep_l)
+            ec = np.concatenate(ec_l)
         else:
             ep = np.empty(0, np.uint64)
             ec = np.empty(0, np.int64)
-        del kept
+        del ep_l, ec_l
 
         # ---- union-find over ALL reads (identical to cluster_reads)
         parent = array("i", range(n))

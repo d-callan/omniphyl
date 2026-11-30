@@ -122,6 +122,13 @@ def dl(url: str, dest: Path, tries: int = 5) -> None:
 # --read-block streaming; full depth is just slower). None = no cap.
 CAP_PAIRS = 3_000_000
 
+# per-run overrides: the metatranscriptomic run is the OOM-pathology
+# case -- screen it ~3x deeper than the panel default so the
+# benchmark still stresses the deep-coverage edge pass instead of
+# only the easy prefix. Mounted prep FASTQs are 3M-pair prefixes, so
+# any cap > CAP_PAIRS falls back to download+cap.
+CAP_OVERRIDES = {"ERR11474981": 10_000_000}
+
 
 def cap_fastq(src: Path, dest: Path, max_pairs: int | None = CAP_PAIRS
               ) -> Path:
@@ -146,15 +153,22 @@ def mounted(name: str) -> Path | None:
 
 def capped_pair(run: str, u1: str, u2: str) -> tuple[Path, Path]:
     """Return capped mate paths for `run`: mounted prep-kernel output
-    if present, else download + local cap."""
-    m1, m2 = (mounted(f"{run}_{mate}.cap.fastq.gz") for mate in "12")
-    if m1 is not None and m2 is not None:
-        return m1, m2
+    if present (and the run's cap fits inside the 3M prefix), else
+    download + local cap at the run's effective cap."""
+    cap = CAP_OVERRIDES.get(run, CAP_PAIRS)
+    if cap is not None and cap <= CAP_PAIRS:
+        m1, m2 = (mounted(f"{run}_{mate}.cap.fastq.gz")
+                  for mate in "12")
+        if m1 is not None and m2 is not None:
+            return m1, m2
     fq1, fq2 = FQDIR / f"{run}_1.fastq.gz", FQDIR / f"{run}_2.fastq.gz"
     dl(u1, fq1)
     dl(u2, fq2)
-    return (cap_fastq(fq1, FQDIR / f"{run}_1.cap.fastq.gz"),
-            cap_fastq(fq2, FQDIR / f"{run}_2.cap.fastq.gz"))
+    tag = "" if cap == CAP_PAIRS else f"_{cap or 'all'}"
+    return (cap_fastq(fq1, FQDIR / f"{run}_1.cap{tag}.fastq.gz",
+                      max_pairs=cap),
+            cap_fastq(fq2, FQDIR / f"{run}_2.cap{tag}.fastq.gz",
+                      max_pairs=cap))
 
 
 def run_screen(fq1: Path, fq2: Path, pref: Path,
