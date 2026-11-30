@@ -13,6 +13,7 @@ import csv
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 for host in ("github.com", "ftp.sra.ebi.ac.uk"):
@@ -34,11 +35,24 @@ FQ = WORK / "fastq"
 FQ.mkdir(exist_ok=True)
 
 
-def dl(url: str, dest: Path) -> None:
+def dl(url: str, dest: Path, tries: int = 5) -> None:
     if dest.exists() and dest.stat().st_size > 0:
         return
-    subprocess.run(["curl", "-fSL", "--retry", "3", "-o", str(dest),
-                    f"https://{url}"], check=True)
+    part = Path(str(dest) + ".part")
+    for t in range(tries):
+        try:
+            subprocess.run(["curl", "-fSL", "--retry", "3",
+                            "--retry-all-errors", "-o", str(part),
+                            f"https://{url}"], check=True)
+            part.replace(dest)
+            return
+        except subprocess.CalledProcessError:
+            part.unlink(missing_ok=True)
+            if t == tries - 1:
+                raise
+            print(f"   dl {url} attempt {t + 1} failed; retrying",
+                  flush=True)
+            time.sleep(30)
 
 
 for t in csv.DictReader(open(TRUTH), delimiter="\t"):
