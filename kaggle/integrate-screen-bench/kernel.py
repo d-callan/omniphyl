@@ -146,9 +146,14 @@ def cap_fastq(src: Path, dest: Path, max_pairs: int | None = CAP_PAIRS
 
 def mounted(name: str) -> Path | None:
     """Find `name` under /kaggle/input (e.g. the fastq-prep kernel's
-    capped FASTQs mounted via kernel_sources)."""
-    hits = sorted(glob.glob(f"/kaggle/input/**/{name}", recursive=True))
-    return Path(hits[0]) if hits else None
+    capped FASTQs mounted via kernel_sources). Kaggle datasets
+    decompress .gz uploads and drop the suffix, so try the
+    uncompressed variant too -- io._open sniffs magic bytes."""
+    for n in dict.fromkeys((name, name.removesuffix(".gz"))):
+        hits = sorted(glob.glob(f"/kaggle/input/**/{n}", recursive=True))
+        if hits:
+            return Path(hits[0])
+    return None
 
 
 def capped_pair(run: str, u1: str, u2: str) -> tuple[Path, Path]:
