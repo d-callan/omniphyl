@@ -294,6 +294,7 @@ def select_assemblies(rows: list[dict], levels: set[str],
             and r.get("version_status") == "latest"
             and r.get("genome_rep") == "Full"
             and _excl_ok(r, include_mags=include_mags)
+            and r.get("_gtdb_qc_ok", True)
             and r.get("ftp_path", "").startswith(("ftp://", "https://"))]
     rng.shuffle(keep)
 
@@ -316,7 +317,7 @@ def select_assemblies(rows: list[dict], levels: set[str],
                             key=lambda rk: abs(rk_order.index(rk) - i_req))
         groups: dict[str, list] = defaultdict(list)
         for r in keep:
-            lin = (r.get("_gtdb_lin")
+            lin = (r.get("_gtdb_lin") or r.get("_ictv_lin")
                    or tax_map.get(r.get("species_taxid", ""), {}))
             rank_val = lin.get(one_per_rank)
             if not rank_val:
@@ -1000,6 +1001,38 @@ def tax_domain_fallback(tax: dict, group: str) -> dict:
     return rec
 
 
+# uncultured/metagenome placeholder species names are shared across
+# thousands of unrelated MAGs -- emitting them as species/genus labels
+# would teach a fake class (plan sec 2.2). Bare 'Candidatus' alone is a
+# placeholder; 'Candidatus Foo' is a real named status and stays.
+PLACEHOLDER_RE = re.compile(
+    r"^(uncultured|unidentified|metagenome|candidatus\s*$)", re.I)
+
+
+def merge_taxonomy(row: dict, tax_map: dict) -> tuple[dict, str]:
+    """NCBI-primary taxonomy merge -> (RANKS-keyed dict, tax_source).
+
+    RANKS labels prefer NCBI rankedlineage -- the convention downstream
+    tools (Kraken2/MetaPhlAn, clinical reporting) speak. GTDB fills
+    only ranks NCBI leaves empty, so MAGs/SAGs absent from NCBI still
+    emit labels while the phylum vocab stays single-convention (no
+    silent Proteobacteria/Pseudomonadota fork). tax_source in
+    {ncbi,gtdb,mixed,none} lets eval reconcile renamed clades.
+    """
+    ncbi = tax_map.get(row.get("species_taxid", ""), {}) or {}
+    gtdb = row.get("_gtdb_lin") or {}
+    merged = {rk: (ncbi.get(rk) or gtdb.get(rk) or "") for rk in RANKS}
+    n_ncbi = sum(1 for rk in RANKS if ncbi.get(rk))
+    n_gtdb = sum(1 for rk in RANKS if gtdb.get(rk) and not ncbi.get(rk))
+    src = ("mixed" if n_ncbi and n_gtdb else
+           "ncbi" if n_ncbi else
+           "gtdb" if n_gtdb else "none")
+    for rk in ("genus", "species"):
+        if PLACEHOLDER_RE.match(merged.get(rk) or ""):
+            merged[rk] = ""
+    return merged, src
+
+
 def slice_fragments(seq: str, lo: int, hi: int,
                     nt_budget: int, max_amb_frac: float,
                     rng: random.Random):
@@ -1103,14 +1136,134 @@ def load_gtdb_taxonomy(cache: Path,
 
 
 def attach_gtdb_lineage(rows: list[dict],
-                        gtdb_map: dict[str, dict]) -> int:
-    """Attach _gtdb_lin to matching rows in place; return match count."""
+                        gtdb_map: dict[str, dict],
+                        gtdb_qc: dict | None = None) -> int:
+    """Attach _gtdb_lin (+ _gtdb_qc_ok when metadata loaded) in place."""
     n = 0
     for r in rows:
         acc = r.get("assembly_accession", "")
-        lin = gtdb_map.get(acc) or gtdb_map.get(acc.split(".")[0])
+        stem = acc.split(".")[0]
+        lin = gtdb_map.get(acc) or gtdb_map.get(stem)
         if lin:
             r["_gtdb_lin"] = lin
+            n += 1
+        if gtdb_qc:
+            qc = gtdb_qc.get(acc) or gtdb_qc.get(stem)
+            if qc:
+                comp, contam = qc
+                r["_gtdb_qc_ok"] = (comp >= GTDB_MIN_COMPLETENESS
+                                    and contam <= GTDB_MAX_CONTAMINATION)
+    return n
+
+
+GTDB_RELEASE = "r226"
+GTDB_META_FILES = {
+    "archaea": f"ar53_metadata_{GTDB_RELEASE}.tar.gz",
+    "bacteria": f"bac120_metadata_{GTDB_RELEASE}.tar.gz",
+}
+# GenBank rows lack excluded_from_refseq entirely, so _excl_ok alone
+# passes chimeric/low-quality MAGs straight into the corpus. The GTDB
+# CheckM metrics are the only QC signal covering them (plan sec 2.2).
+GTDB_MIN_COMPLETENESS = 80.0
+GTDB_MAX_CONTAMINATION = 10.0
+
+
+def load_gtdb_metadata(cache: Path,
+                       groups: set[str] | None = None) -> dict[str, tuple]:
+    """accession -> (checkm_completeness, checkm_contamination) from the
+    release-pinned GTDB metadata tarballs."""
+    want = [g for g in ("archaea", "bacteria")
+            if groups is None or g in groups]
+    out: dict[str, tuple] = {}
+    for g in want:
+        fname = GTDB_META_FILES[g]
+        p = cache / fname
+        if not p.exists():
+            print(f"downloading GTDB metadata {fname} ...")
+            download(f"{GTDB_BASE}/{fname}", p)
+        with tarfile.open(p, "r:gz") as tf:
+            member = next(m for m in tf if m.name.endswith(".tsv"))
+            with tf.extractfile(member) as f:
+                rows = csv.DictReader(
+                    io.TextIOWrapper(f, encoding="utf-8",
+                                     errors="replace"),
+                    delimiter="\t")
+                for row in rows:
+                    acc = row.get("accession", "")
+                    if acc.startswith(("RS_", "GB_")):
+                        acc = acc[3:]
+                    try:
+                        qc = (float(row["checkm_completeness"]),
+                              float(row["checkm_contamination"]))
+                    except (TypeError, ValueError):
+                        continue
+                    out[acc] = qc
+                    out[acc.split(".")[0]] = qc
+    return out
+
+
+# ICTV VMR fallback for viral rank bucketing: GTDB covers bacteria/
+# archaea only, so viral rows without a rankedlineage value for the
+# selection rank would otherwise pool under _unresolved (plan sec 2.2).
+# The prefetch job drops the release CSV at <cache>/ictv_vmr.csv; the
+# URL constant documents the fetch for ad-hoc runs (URL may drift with
+# MSL releases -- a stale URL degrades to {} and lineage-only grouping).
+ICTV_VMR_URL = "https://ictv.global/msl/current/vmr.csv"
+ICTV_RANK_COLS = {"realm": "domain", "phylum": "phylum",
+                  "class": "class", "order": "order",
+                  "family": "family", "genus": "genus",
+                  "species": "species"}
+
+
+def load_ictv(cache: Path) -> dict[str, dict]:
+    """lower-case species name -> {rank: name} from the ICTV VMR CSV."""
+    p = next((cache / n for n in ("ictv_vmr.csv", "vmr.csv")
+              if (cache / n).exists()), cache / "ictv_vmr.csv")
+    if not p.exists():
+        try:
+            download(ICTV_VMR_URL, p)
+        except Exception as e:
+            print(f"  ICTV VMR unavailable ({e}); viral selection uses "
+                  "rankedlineage only", file=sys.stderr)
+            return {}
+    out: dict[str, dict] = {}
+    with open(p, encoding="utf-8", errors="replace") as f:
+        for row in csv.DictReader(f):
+            lower = {k.strip().lower(): v for k, v in row.items()}
+            rec = {rank: lower[col].strip()
+                   for col, rank in ICTV_RANK_COLS.items()
+                   if lower.get(col, "").strip()}
+            sp = rec.get("species")
+            if sp:
+                out[sp.lower()] = rec
+    return out
+
+
+def attach_ictv_lineage(rows: list[dict],
+                        ictv_map: dict[str, dict]) -> int:
+    """Attach _ictv_lin by organism-name match; return match count.
+
+    NCBI organism names and ICTV VMR species names drift in prefix
+    wording ('Escherichia virus T4' vs 'Escherichia phage T4'), so the
+    fallback index keys on the distinctive LAST token (strain/serotype
+    tag like 't4'/'lambda') and requires at least one shared token.
+    """
+    by_last: dict[str, list] = defaultdict(list)
+    for k, v in ictv_map.items():
+        toks = k.split()
+        by_last[toks[-1]].append((set(toks), v))
+    n = 0
+    for r in rows:
+        name = (r.get("organism_name") or "").lower()
+        toks = name.split()
+        lin = ictv_map.get(name)
+        if lin is None and toks:
+            for kt, v in by_last.get(toks[-1], []):
+                if kt & set(toks):
+                    lin = v
+                    break
+        if lin:
+            r["_ictv_lin"] = lin
             n += 1
     return n
 
@@ -1594,6 +1747,12 @@ def main():
                     help="existing corpus dir (fragments.fna + labels.tsv) to "
                          "extend incrementally: pre-populates covered rank "
                          "counts and skips already-sliced accessions")
+    ap.add_argument("--group-phylum-floor", default="",
+                    help="comma map of per-group GTDB-only phylum "
+                         "quotas, e.g. 'bacteria=1': after the genbank "
+                         "pass, ensure at least N genbank picks per "
+                         "GTDB phylum absent from all RefSeq picks "
+                         "(plan sec 2.2 dark-matter floor)")
     ap.add_argument("--group-genus-floor", default="",
                     help="comma map of per-group genus-floor quotas, "
                          "e.g. 'bacteria=3,fungi=2': after the species "
@@ -1659,6 +1818,7 @@ def main():
                    "nt_budget": "group_nt_budget",
                    "levels": "group_levels",
                    "genus_floor": "group_genus_floor",
+                   "phylum_floor": "group_phylum_floor",
                    "boundary_frac": "group_boundary_frac"}
         for mkey, fname in flag_of.items():
             if prof.get("group_maps", {}).get(mkey):
@@ -1692,6 +1852,7 @@ def main():
         for k, v in parse_group_map(args.group_levels, str).items()
     }
     grp_floor = parse_group_map(args.group_genus_floor, int)
+    grp_phfloor = parse_group_map(args.group_phylum_floor, int)
     grp_bfrac = parse_group_map(args.group_boundary_frac, float)
 
     base_accs: set[str] = set()
@@ -1737,6 +1898,15 @@ def main():
     gtdb_map = (load_gtdb_taxonomy(cache, set(args.groups)
                                    | set(args.genbank_groups))
                 if args.gtdb and not args.from_plan else {})
+    # CheckM QC only matters when MAGs/SAGs are eligible (the genbank
+    # gap-fill path); refseq-only runs don't need the big metadata tar.
+    gtdb_qc = (load_gtdb_metadata(cache, set(args.groups)
+                                  | set(args.genbank_groups))
+               if (args.gtdb and args.include_mags
+                   and not args.from_plan) else {})
+    ictv_map = (load_ictv(cache)
+                if "viral" in args.groups and not args.from_plan
+                else {})
 
     # 1-2. summaries + selection (with GFF HEAD-check pre-filter)
     gb_groups = set(args.genbank_groups)
@@ -1757,7 +1927,10 @@ def main():
 
         rows = load_summary(g, cache)
         if gtdb_map and g in ("archaea", "bacteria"):
-            attach_gtdb_lineage(rows, gtdb_map)
+            attach_gtdb_lineage(rows, gtdb_map, gtdb_qc)
+        if ictv_map and g == "viral":
+            print(f"  {g}: ICTV matched "
+                  f"{attach_ictv_lineage(rows, ictv_map)} species")
         sel = select_assemblies(rows, g_lvls, g_rank,
                                 rng, skipped, args.workers,
                                 tax_resolver=resolve_taxonomy,
@@ -1828,7 +2001,7 @@ def main():
                        if (r.get("gbrs_paired_asm") or "na").strip()
                        in ("", "na")]
             if gtdb_map and g in ("archaea", "bacteria"):
-                attach_gtdb_lineage(gb_rows, gtdb_map)
+                attach_gtdb_lineage(gb_rows, gtdb_map, gtdb_qc)
             gb_sel = select_assemblies(
                 gb_rows, gb_levels, g_gb_rank, rng, skipped,
                 args.workers, tax_resolver=resolve_taxonomy, cache=cache,
@@ -1841,6 +2014,28 @@ def main():
                 r["_seq_source"] = "genbank"
             n_gb = len(gb_sel)
             sel.extend(gb_sel)
+            g_phf = grp_phfloor.get(g)
+            if g_phf and gtdb_map:
+                # GTDB-only phylum floor: phyla absent from all refseq
+                # picks get >= g_phf genbank picks even when their
+                # families are already covered at the genbank rank
+                covered_phy = {(r.get("_gtdb_lin") or {}).get("phylum")
+                               for r in sel}
+                covered_phy.discard(None)
+                ph_sel = select_assemblies(
+                    gb_rows, gb_levels, "phylum", rng, skipped,
+                    args.workers, tax_resolver=resolve_taxonomy,
+                    cache=cache, per_rank_n=g_phf,
+                    require_gff=False,
+                    covered={phy: g_phf for phy in covered_phy},
+                    covered_n=0, mark_unresolved=False,
+                    include_mags=args.include_mags,
+                    exclude_accs=excl_all | {
+                        r["assembly_accession"] for r in sel})
+                for r in ph_sel:
+                    r["_seq_source"] = "genbank"
+                sel.extend(ph_sel)
+                print(f"  {g}: GTDB phylum floor -> +{len(ph_sel)}")
         for r in sel:
             r["_nt_budget"] = (args.group_nt_total // len(sel)
                                if args.group_nt_total and sel else g_nt)
@@ -1942,7 +2137,10 @@ def main():
                        RANKS +
                        ["intron_frac", "rna_frac", "active_frame",
                         "struct_flags", "domain_ids",
-                        "replicon", "gcode"])
+                        "replicon", "gcode", "sample_stratum",
+                        "tax_source",
+                        "gtdb_phylum", "gtdb_family",
+                        "gtdb_genus", "gtdb_species"])
         with ThreadPoolExecutor(max_workers=args.workers) as ex:
             futs = {ex.submit(slice_assembly, r, gdir, args, cache): r
                     for r in selected}
@@ -1959,10 +2157,9 @@ def main():
                          "reason": f"fetch_error: {e}"})
                 else:
                     row, label_source, frags, n_veu_unmatched, seq_meta = res
-                    tax = tax_domain_fallback(
-                        row.get("_gtdb_lin")
-                        or tax_map.get(row.get("species_taxid", ""), {}),
-                        row["group"])
+                    tax, tax_src = merge_taxonomy(row, tax_map)
+                    tax = tax_domain_fallback(tax, row["group"])
+                    gtdb_lin = row.get("_gtdb_lin") or {}
                     for seqid, s, e, frag, stats in frags:
                         fid = (f"{row['assembly_accession']}|{seqid}"
                                f"|{s}-{e}")
@@ -2009,7 +2206,14 @@ def main():
                              frac_s, bnd_s, nb_s, boff_s] +
                             [tax.get(r, "") or "" for r in RANKS] +
                             [intr_s, rna_s, frame_s, flag_s, dom_s,
-                             rep_s, str(gcode_i)])
+                             rep_s, str(gcode_i),
+                             (stats.get("stratum", "uniform")
+                              if isinstance(stats, dict) else "uniform"),
+                             tax_src,
+                             gtdb_lin.get("phylum", ""),
+                             gtdb_lin.get("family", ""),
+                             gtdb_lin.get("genus", ""),
+                             gtdb_lin.get("species", "")])
                         n_frags += 1
                     if n_veu_unmatched:
                         print(f"  {row['assembly_accession']}: "

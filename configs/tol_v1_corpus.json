@@ -36,6 +36,9 @@
       "bacteria": 3,
       "fungi": 2
     },
+    "phylum_floor": {
+      "bacteria": 1
+    },
     "nt_budget": {
       "bacteria": 30000,
       "archaea": 45000,
@@ -52,7 +55,7 @@
       "archaea": "genus",
       "fungi": "genus",
       "plant": "family",
-      "protozoa": "species",
+      "protozoa": "family",
       "viral": "species"
     },
     "genbank_n": {
@@ -99,6 +102,8 @@
     "boundary_frac 0.4 on euk groups is the interim uniform-sampler stratification; replaced by slice_euk_stratified quotas (35/25/20/20) once that lands (plan sec 2.3).",
     "viral nt_budget 25000 is the cap; the min(2*genome_len) effective cap + small-virus dedup lands with plan sec 2.4.",
     "include_accessions pins host anchors: GRCh38.p14, T2T-CHM13v2.0, GRCm39 at 1000 windows (500 kb); other anchors (rat/pig/cow/dog) fall under the mammalian group budget and may be added here with pinned accessions.",
+    "phylum_floor bacteria=1: >=1 GenBank pick per GTDB-only phylum (CPR/DPANN-style dark matter) even when its families are already covered (plan sec 2.2).",
+    "protozoa genbank_rank=family: the microeukaryote SAG gap-fill tier -- ~1 pick per uncovered family, taxonomy-only windows (plan sec 2.2).",
     "excluded benchmark accessions pass via --exclude-accessions configs/benchmark_exclusion_accessions.txt at select-only time, not in this file."
   ]
 }
