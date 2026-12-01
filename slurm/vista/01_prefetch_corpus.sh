@@ -19,17 +19,24 @@ PY="$ENV/bin/python"
 cd "$OMNIPHYL"
 
 # 1. Deterministic selection: frozen ledger + refiner panel plan.
-$PY scripts/fetch_refseq_corpus.py \
-  --tol-profile configs/tol_v1_corpus.json \
-  --exclude-accessions configs/benchmark_exclusion_accessions.txt \
-  --select-only --out-plan "$ART/tol_v1_selection.tsv" \
-  --outdir "$TOL/corpus_v1" --cache-dir "$TOL/cache"
+# Guarded by output existence so a re-run after a late failure
+# (e.g. refiner UNRESOLVED exit-1 under set -e, or prefetch crash)
+# resumes instead of redoing selection incl. ~40k network GFF probes.
+if [[ ! -s "$ART/tol_v1_selection.tsv" ]]; then
+  $PY scripts/fetch_refseq_corpus.py \
+    --tol-profile configs/tol_v1_corpus.json \
+    --exclude-accessions configs/benchmark_exclusion_accessions.txt \
+    --select-only --out-plan "$ART/tol_v1_selection.tsv" \
+    --outdir "$TOL/corpus_v1" --cache-dir "$TOL/cache"
+fi
 
-$PY scripts/fetch_refiner_panel.py \
-  --panel configs/refiner_tol_panel.json \
-  --out-plan "$ART/refiner_v1_selection.tsv" \
-  --cache-dir "$TOL/cache" \
-  --emit-exclusions "$ART/refiner_heldout_exclusions.txt"
+if [[ ! -s "$ART/refiner_v1_selection.tsv" ]]; then
+  $PY scripts/fetch_refiner_panel.py \
+    --panel configs/refiner_tol_panel.json \
+    --out-plan "$ART/refiner_v1_selection.tsv" \
+    --cache-dir "$TOL/cache" \
+    --emit-exclusions "$ART/refiner_heldout_exclusions.txt"
+fi
 
 # 2. Prefetch all selected .fna.gz/.gff.gz (plus panel) into the
 #    prefix-sharded raw_genomes layout; resumable via .part skip.
@@ -52,9 +59,11 @@ $PY scripts/fetch_refseq_corpus.py \
 #    separate fetch: GCF_000001405.40 is already a panel accession
 #    under raw_genomes.
 mkdir -p "$TOL/cache/screen"
+[[ -s "$TOL/cache/screen/phiX174_genomic.fna.gz" ]] || \
 curl -fsSL --retry 5 --retry-delay 10 \
   "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/819/615/GCF_000819615.1_ViralProj14015/GCF_000819615.1_ViralProj14015_genomic.fna.gz" \
   -o "$TOL/cache/screen/phiX174_genomic.fna.gz"
+[[ -s "$TOL/cache/screen/UniVec_Core.fna" ]] || \
 curl -fsSL --retry 5 --retry-delay 10 \
   "https://ftp.ncbi.nlm.nih.gov/pub/UniVec/UniVec_Core" \
   -o "$TOL/cache/screen/UniVec_Core.fna"
