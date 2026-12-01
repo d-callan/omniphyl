@@ -19,9 +19,11 @@ cd "$OMNIPHYL"
 mkdir -p "$ART/eval_report"
 
 "$PY" scripts/eval_tol_suite.py \
-  --bundle "$ART/omniphyl_tol_v1_bundled.pt" \
+  --stage1 "$ART/stage1_tol_v1/best.pt" \
+  --refiner "$ART/omniphyl_tol_v1_bundled.pt" \
   --panel-plan "$ART/refiner_v1_selection.tsv" \
   --corpus-labels "$TOL/corpus_v1/screened/labels_screened.tsv" \
+  --fragments "$TOL/corpus_v1/screened/fragments_screened.fna" \
   --cache-dir "$TOL/cache" \
   --stage1-cache "$TOL/refiner_v1/stage1_cache" \
   --outdir "$ART/eval_report" \
