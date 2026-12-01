@@ -60,7 +60,7 @@ $PY "$OMNIPHYL/scripts/screen_contaminants.py" \
 $PY "$OMNIPHYL/scripts/audit_corpus.py" \
   --labels screened/labels_screened.tsv \
   --plan "$ART/tol_v1_selection.tsv" \
-  --exclude-accessions "$OMNIPHYL/configs/benchmark_exclusion_accessions.txt" \
+  --exclude-accessions "$ART/benchmark_exclusion_accessions.txt" \
   --report "$ART/corpus_qc_report.json"
 
 # 5. Pack to the mmap binary store (~9 GB) + archive artifacts.
