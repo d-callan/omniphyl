@@ -35,6 +35,27 @@ srun --ntasks-per-node=1 bash -c '
 # 3B. Refiner v2 DDP: --balance-genomes, chr-level val inside train
 #     taxa only (--val-seqids); the 16 external eval units stay
 #     untouched until 05.
+#
+# train_refiner --data takes repeatable (FASTA, GFF3) pairs -- one per
+# role=train panel row. FASTAs are the seqid-filtered {acc}.fna files
+# written by step 3A (heldout seqids excluded), GFFs are the
+# prefetched raw_genomes references. --cache-dir reuses the step-3A
+# res.pkl files; --model lets a cache miss self-heal.
+FASTA_DIR=$CACHE_DIR/../fasta
+DATA_ARGS=()
+while IFS=$'\t' read -r acc role _rest; do
+  [[ $role == train ]] || continue
+  fa="$FASTA_DIR/$acc.fna"
+  gff="$TOL/cache/raw_genomes/${acc:0:7}/$acc.gff.gz"
+  if [[ -f $fa && -f $gff ]]; then
+    DATA_ARGS+=(--data "$fa" "$gff")
+  else
+    echo "WARN: $acc missing fa=$fa or gff=$gff" >&2
+  fi
+done < <(tail -n +2 "$PANEL_PLAN")
+echo "refiner --data pairs: $((${#DATA_ARGS[@]} / 3))"
+(( ${#DATA_ARGS[@]} >= 3 )) || { echo "FATAL: no train pairs"; exit 1; }
+
 MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
 MASTER_PORT=29501
 export OMP_NUM_THREADS=4
@@ -45,7 +66,8 @@ ibrun -np "$SLURM_NNODES" bash -c '
     --master_addr='"$MASTER_ADDR"' --master_port='"$MASTER_PORT"' \
     '"$OMNIPHYL"'/scripts/train_refiner.py \
       --arch-config '"$OMNIPHYL"'/docs/tol-arch-locked.json \
-      --data "'"$CACHE_DIR"'" \
+      --model '"$S1CKPT"' --cache-dir '"$CACHE_DIR"' \
+      '"${DATA_ARGS[@]}"' \
       --balance-genomes --amp bf16 \
       --epochs 25 --batch-size 16 \
       --out "'"$TOL"'/runs/refiner_tol_v1" \
