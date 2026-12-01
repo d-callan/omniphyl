@@ -1603,12 +1603,16 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
         # --nt-budget is per ACCESSION; each seqid draws a
         # length-proportional share so every nucleotide position is
         # equally likely to be sampled regardless of contig count.
-        seq_lens = {s: len(q) for s, q, _h in iter_fasta_gz(fna)}
+        excl_seqids = set(args.exclude_seqids)
+        seq_lens = {s: len(q) for s, q, _h in iter_fasta_gz(fna)
+                    if s not in excl_seqids}
         total_len = sum(seq_lens.values())
         frags = []
         seq_meta: dict[str, tuple] = {}
         n_veu_unmatched = 0
         for seqid, seq, hdr in iter_fasta_gz(fna):
+            if seqid in excl_seqids:
+                continue
             # per-contig genetic code: majority transl_table across CDS
             # records (default 1 when the GFF lacks CDS or declares none)
             gc_votes = feats.get(seqid, {}).get("gcodes")
@@ -1866,6 +1870,11 @@ def main():
     ap.add_argument("--group-boundary-frac", default="",
                     help="comma map of per-group --boundary-frac "
                          "overrides, e.g. 'bacteria=0.3,protozoa=0.4'")
+    ap.add_argument("--exclude-seqids", nargs="+", default=[],
+                    help="skip these replicon accessions entirely when "
+                         "slicing (plan sec 2.5: human NC_000021.9/"
+                         "NC_000022.11/NC_012920.1 stay out of Stage-1 "
+                         "so chr21/22/chrM refiner eval units are unseen)")
     ap.add_argument("--exclude-accessions", type=Path, default=None,
                     help="file of assembly accessions (one per line, "
                          "'#' comments ok, version optional) excluded "

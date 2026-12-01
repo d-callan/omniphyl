@@ -21,7 +21,8 @@
     "veupath": true,
     "veupath_groups": ["protozoa"],
     "genbank_groups": ["archaea", "bacteria", "fungi", "plant",
-                       "protozoa", "viral"]
+                       "protozoa", "viral"],
+    "exclude_seqids": ["NC_000021.9", "NC_000022.11", "NC_012920.1"]
   },
   "group_maps": {
     "one_per_rank": {

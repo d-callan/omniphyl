@@ -32,7 +32,8 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import (DataLoader, Dataset, DistributedSampler)
+from torch.utils.data import (DataLoader, Dataset, DistributedSampler,
+                              Sampler)
 
 # Single source of truth for encoders + model classes: the installable
 # package in src/omniphyl/. The path insert keeps `python3
@@ -111,6 +112,38 @@ def eval_crop_seq(s: str, crop: int = 0, paired: int = 0) -> str:
     if crop and len(s) > crop:
         return s[:crop]
     return s
+
+
+class GroupTempSampler(Sampler):
+    """Per-rank weighted sampler for group temperature rebalancing.
+
+    weight_i = freq(group_i)^(1/T - 1): T=1 is uniform over windows
+    (group share proportional to window count, i.e. plain shuffle),
+    T->inf gives every group equal expected share. Each rank draws
+    n_per_rank indices WITH replacement from a per-(epoch,rank) seed --
+    the weighted analogue of DistributedSampler's per-epoch shuffle;
+    rank shards may overlap since sampling is stochastic anyway.
+    """
+    def __init__(self, weights, num_replicas=1, rank=0, seed=0,
+                 drop_last=True):
+        self.weights = weights
+        self.n = (len(weights) // num_replicas if drop_last
+                  else -(-len(weights) // num_replicas))
+        self.rank, self.seed = rank, seed
+        self.epoch = 0
+
+    def set_epoch(self, e):
+        self.epoch = e
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(
+            self.seed + self.epoch * 131 + self.rank * 7919)
+        yield from torch.multinomial(
+            self.weights, self.n, replacement=True,
+            generator=g).tolist()
+
+    def __len__(self):
+        return self.n
 
 
 class FragmentDataset(Dataset):
@@ -606,6 +639,11 @@ def main():
                     help="fraction of each train genome's windows withheld "
                          "as one contiguous span for within-genome val "
                          "(species coverage for singleton-species genomes)")
+    ap.add_argument("--group-sample-temp", type=float, default=1.0,
+                    help="temperature on group window-frequency for the "
+                         "train sampler: weight = freq(group)^(1/T - 1). "
+                         "T=1 proportional (default), T>1 flattens "
+                         "dominant groups toward equal shares")
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--vertex-permute-augment", action="store_true",
                     help="randomly permute CGR corner vertices per fragment "
@@ -902,9 +940,18 @@ def main():
                              aa_extra_v2=args.aa_extra_v2,
                              replicon=rep_val)
     pin = cuda_ok
-    train_sampler = (DistributedSampler(
-        train_ds, num_replicas=world, rank=rank, shuffle=True,
-        seed=args.seed, drop_last=True) if ddp else None)
+    if args.group_sample_temp != 1.0:
+        gfreq = Counter(m.get("group", "?")
+                        for m in train_meta.values())
+        ex = 1.0 / args.group_sample_temp - 1.0
+        w = torch.tensor(
+            [gfreq[train_meta[fid].get("group", "?")] ** ex
+             for fid in train_ds.ids], dtype=torch.double)
+        train_sampler = GroupTempSampler(w, world, rank, args.seed)
+    else:
+        train_sampler = (DistributedSampler(
+            train_ds, num_replicas=world, rank=rank, shuffle=True,
+            seed=args.seed, drop_last=True) if ddp else None)
     val_sampler = (DistributedSampler(
         val_ds, num_replicas=world, rank=rank, shuffle=False)
         if ddp else None)
