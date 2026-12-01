@@ -1972,6 +1972,12 @@ def main():
                          "DIR/raw_genomes/{acc:0:7}/{acc}.{fna,gff}.gz "
                          "and summaries/taxdump/GTDB must already be "
                          "cached there (gg compute-node mode)")
+    ap.add_argument("--cache-dir", type=Path, default=None,
+                    help="same cache layout as --offline-cache but "
+                         "network fetches stay allowed (a prefetch/ "
+                         "login-node pass can warm the cache a later "
+                         "--offline-cache run reads back). "
+                         "--offline-cache wins when both are given")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
     # --tol-profile resolves BEFORE parse_args so its values become
@@ -2005,7 +2011,8 @@ def main():
 
     rng = random.Random(args.seed)
     args.outdir.mkdir(parents=True, exist_ok=True)
-    cache = args.offline_cache or (args.outdir / "_ncbi_cache")
+    cache = (args.offline_cache or args.cache_dir
+             or (args.outdir / "_ncbi_cache"))
     # transient genome downloads. OMNIPHYL_GENOMES_DIR lets the runner put
     # them outside the persisted corpus dir (Kaggle captures everything
     # under /kaggle/working as kernel output -- leftover in-flight
@@ -2261,7 +2268,8 @@ def main():
         if not args.from_plan:
             sys.exit("--prefetch requires --from-plan")
         n_fail = prefetch_plan(selected,
-                               OFFLINE_CACHE or (args.outdir / "_ncbi_cache"),
+                               OFFLINE_CACHE or args.cache_dir
+                               or (args.outdir / "_ncbi_cache"),
                                args.dl_workers, args.require_gff)
         print(f"prefetch: {len(selected) - n_fail}/{len(selected)} "
               f"accessions ok")
