@@ -1,0 +1,52 @@
+{
+  "schema": "omniphyl-tol-arch-v1",
+  "stage1": {
+    "backbone": "msfcgr",
+    "ms_ks": [4, 5, 6],
+    "pos_channels": true,
+    "dna_complexity_stats": true,
+    "width": 96,
+    "aux": ["aa"],
+    "aa_mode": "gated",
+    "aa_extra_v2": true,
+    "aa_drop": 0.2,
+    "head": "flat",
+    "flat_prior_tau": 1.0,
+    "head_bottleneck": 256,
+    "bottleneck_min_classes": 8192,
+    "struct_head": true,
+    "replicon_head": true,
+    "domain_head_k": 512,
+    "annot_ctx": true,
+    "var_len_prob": 0.25,
+    "min_train_len": 150
+  },
+  "stage2_refiner": {
+    "arch_version": 2,
+    "chunk": 32768,
+    "chunk_stride": 24576,
+    "hidden": 96,
+    "dilations": [1, 2, 4, 8, 16, 32, 64, 128],
+    "rnn_pool": 8,
+    "tfm_pool": 64,
+    "tfm_layers": 2,
+    "nhead": 4,
+    "n_phase": 6,
+    "cond_mode": "reduced",
+    "canonical_isoform_only": true
+  },
+  "corpus_contract": {
+    "packed_format": "v1",
+    "labels_extra_columns": [
+      "replicon", "transl_table", "sample_stratum", "tax_source",
+      "gtdb_phylum", "gtdb_family", "gtdb_genus", "gtdb_species"
+    ],
+    "contam_screen_mode": "clade_aware_v2"
+  },
+  "notes": [
+    "stage1 keys map to train_omniphyl.py argparse dests via --arch-config; ms_ks is documentation-only (module constant, no CLI flag) and is skipped by the consumer's non-aux-list rule.",
+    "stage2_refiner uses the implemented OmniPhylRefiner ctor names (rnn_pool/tfm_pool/tfm_layers/n_phase), not the plan-template aliases (meso_pool/macro_pool/macro_layers/phase_head).",
+    "stage2_refiner.hidden=96 records the implemented v2 default; the plan template's 128 was aspirational and is not the benched value.",
+    "cond_mode is consumed as the --cond-mode default (explicit flag still wins); canonical_isoform_only documents canonical_txs() which is applied unconditionally."
+  ]
+}

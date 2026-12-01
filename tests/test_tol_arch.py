@@ -9,10 +9,12 @@ CPU-only, zero network. Covers:
      canonical-isoform / ST_RNA / ST_DUAL labels, long-intron decode
   5. backward compat: v1 refiner ckpt (8192 chunk) + v6 Stage-1 ckpt
   6. checkpoint portability: no DDP/compile prefixes, CPU float32
-Plus the profile.py clustering/host-filter invariants.
+Plus the profile.py clustering/host-filter invariants and the
+docs/tol-arch-locked.json contract (stage1/stage2_refiner blocks).
 
 Run: python3 -m pytest tests/test_tol_arch.py  (or python3 tests/test_tol_arch.py)
 """
+import json
 import tempfile
 import types
 import sys
@@ -43,7 +45,8 @@ from omniphyl.refiner import (  # noqa: E402
     ST_RNA, ST_DUAL,
     S_START_P, S_STOP_P, S_DON_P, S_ACC_P,
     S_START_M, S_STOP_M, S_DON_M, S_ACC_M,
-    N_STATES, N_SITES)
+    N_STATES, N_SITES,
+    N_PHASE, CHUNK, CHUNK_STRIDE, COND_MODES)
 from pack_corpus import pack  # noqa: E402
 from train_omniphyl import FragmentDataset  # noqa: E402
 import train_refiner as tr  # noqa: E402
@@ -520,10 +523,44 @@ def test_profile_invariants():
     check("host unit dropped", ids == ["r2"] and nd == 1, str(ids))
 
 
-# ------------------------------------------------------------------------ main
+# ------------------------------------------------ 7. arch lock contract ---
+
+
+def test_arch_lock():
+    print("[7] docs/tol-arch-locked.json contract]")
+    p = ROOT / "docs" / "tol-arch-locked.json"
+    check("lock file exists", p.exists())
+    if not p.exists():
+        return
+    lock = json.loads(p.read_text())
+    check("schema", lock.get("schema") == "omniphyl-tol-arch-v1")
+    s1 = lock.get("stage1", {})
+    check("stage1 backbone/width", s1.get("backbone") == "msfcgr"
+          and s1.get("width") == 96)
+    s2 = lock.get("stage2_refiner", {})
+    geo = ("hidden", "dilations", "rnn_pool", "tfm_pool",
+           "tfm_layers", "nhead", "n_phase", "chunk", "chunk_stride")
+    check("stage2 geometry keys", all(k in s2 for k in geo),
+          extra=",".join(k for k in geo if k not in s2))
+    import inspect
+    params = set(inspect.signature(OmniPhylRefiner.__init__).parameters)
+    ctor_keys = {k for k in geo if k not in ("chunk", "chunk_stride")}
+    check("stage2 keys are ctor params", ctor_keys <= params,
+          extra=",".join(sorted(ctor_keys - params)))
+    check("stage2 frozen values",
+          s2.get("dilations") == [1, 2, 4, 8, 16, 32, 64, 128]
+          and s2.get("n_phase") == N_PHASE
+          and s2.get("chunk") == CHUNK
+          and s2.get("chunk_stride") == CHUNK_STRIDE
+          and s2.get("cond_mode") in COND_MODES)
+
 
 ALL = [test_packed_parity, test_gap_reconcile, test_gcode,
-       test_refiner_v2, test_compat_portable, test_profile_invariants]
+       test_refiner_v2, test_compat_portable, test_profile_invariants,
+       test_arch_lock]
+
+
+# ------------------------------------------------------------------------ main
 
 
 def main() -> int:

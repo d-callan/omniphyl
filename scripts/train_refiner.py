@@ -739,10 +739,14 @@ def main():
                     help="mixed precision autocast dtype (fp16 also "
                          "enables GradScaler; bf16 needs no scaler)")
     ap.add_argument("--arch-config", type=Path, default=None,
-                    help="JSON of OmniPhylRefiner geometry overrides "
-                         "(hidden, dilations, rnn_pool, tfm_pool, "
-                         "tfm_layers, nhead, n_phase, chunk, "
-                         "chunk_stride); merged over the v2 defaults")
+                    help="locked arch JSON (e.g. docs/tol-arch-locked.json) "
+                         "or a flat JSON of OmniPhylRefiner geometry "
+                         "overrides (hidden, dilations, rnn_pool, "
+                         "tfm_pool, tfm_layers, nhead, n_phase, chunk, "
+                         "chunk_stride); a 'stage2_refiner' block is "
+                         "used when present; merged over the v2 defaults. "
+                         "cond_mode in the block becomes the --cond-mode "
+                         "default (explicit flag still wins)")
     ap.add_argument("--v1-arch", action="store_true",
                     help="train the original v1 graph (6 blocks "
                          "d<=32, 4x BiGRU, 8192 chunks, no tfm/phase)")
@@ -750,6 +754,16 @@ def main():
                     help="resume-ckpt .pt (model+opt+scaler+epoch)")
     ap.add_argument("--resume-auto", action="store_true",
                     help="resume from <out>.resume.pt if present")
+    # --arch-config may carry a stage2_refiner block (locked contract) or
+    # be a flat geometry override; resolve it and the cond_mode default
+    # BEFORE parse_args so an explicit --cond-mode still wins.
+    pre_args, _ = ap.parse_known_args()
+    arch_cfg_blk = {}
+    if pre_args.arch_config:
+        _j = json.loads(pre_args.arch_config.read_text())
+        arch_cfg_blk = _j.get("stage2_refiner", _j)
+        if "cond_mode" in arch_cfg_blk:
+            ap.set_defaults(cond_mode=arch_cfg_blk["cond_mode"])
     args = ap.parse_args()
 
     # ------------------------------------------------------------- ddp ---
@@ -786,8 +800,8 @@ def main():
              "rnn_pool": 8, "tfm_pool": 64, "tfm_layers": 2,
              "nhead": 4, "n_phase": N_PHASE,
              "chunk": CHUNK, "chunk_stride": CHUNK_STRIDE})
-    if args.arch_config:
-        arch.update(json.loads(args.arch_config.read_text()))
+    if arch_cfg_blk:
+        arch.update(arch_cfg_blk)
     chunk = int(arch["chunk"])
     chunk_stride = int(arch["chunk_stride"])
 
