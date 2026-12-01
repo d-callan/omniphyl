@@ -1,0 +1,42 @@
+# Benchmark exclusion list (plan sec 2.5): assembly accessions that must
+# never contribute Stage-1 training windows. One per line; version
+# optional (a versionless entry excludes all versions). '#' = comment.
+#
+# Scope: Stage-2 Refiner held-out eval panel (plan sec 3.2, col 3),
+# clade_bench/genome benchmarks, and CAMI/clinical test assemblies.
+# Seqid-level exclusions (human NC_000021.9 chr21, NC_000022.11 chr22,
+# NC_012920.1 chrM) are handled by the slice-time seqid exclusion
+# mechanism, not this file -- human assemblies stay selected since
+# chr1-20 are training anchors.
+#
+# TODO: verify each accession against current RefSeq/GenBank summaries
+# at select-only time; audit_corpus.py hard-fails on any excluded
+# accession that still lands in the corpus.
+
+# --- Refiner held-out panel (plan sec 3.2) ---
+GCF_000009045.1   # Bacillus subtilis 168
+GCF_000027345.1   # Mycoplasma pneumoniae M129 (Code 4)
+GCF_000091665.1   # Methanocaldococcus jannaschii
+GCF_000146045.2   # Saccharomyces cerevisiae S288C (R64)
+GCA_000328895.2   # Coprinopsis cinerea okayama (intron-rich basidio)
+GCF_001433935.1   # Oryza sativa Japonica IRGSP-1.0
+GCF_000005575.2   # Anopheles gambiae PEST AgamP4
+GCF_016699485.2   # Gallus gallus bGalGal1.mat.broiler.GRCg7b
+GCA_000002445.2   # Trypanosoma brucei TREU927
+GCF_000004695.1   # Dictyostelium discoideum AX4
+# Plasmodium vivax P01 -- VEuPathDB-only, no NCBI assembly accession;
+# its GCA/GCF equivalent is pinned in configs/refiner_tol_panel.json
+# and audited there.
+
+# --- Viruses held out ---
+# Bacteriophage T7 + Mpox/Vaccinia assemblies -- accessions to pin once
+# the refiner panel fetcher resolves them (configs/refiner_tol_panel.json
+# audit target); placeholder regexes won't match assembly_accession so
+# explicit accessions are required here.
+# TODO: T7, Mpox, Vaccinia accessions
+
+# --- clade_bench.py benchmark panel ---
+# TODO: extract the accession list from scripts/clade_bench.py and pin
+
+# --- CAMI II marine / plant-rhizosphere / mouse-gut test assemblies ---
+# TODO: pin once the CAMI reference accession lists are frozen

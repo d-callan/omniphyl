@@ -65,6 +65,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+import zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -94,6 +95,12 @@ RANKS = ["domain", "phylum", "class", "order", "family", "genus", "species"]
 # completeness is nice-to-have for fragment slicing, not a hard gate.
 LEVEL_PREF = {"Complete Genome": 0, "Chromosome": 1,
               "Scaffold": 2, "Contig": 3}
+
+# --offline-cache mode: download() refuses any network fetch and
+# genomes resolve from the prefetched raw_genomes/{acc:0:7}/ layout
+# (set in main() from --offline-cache; gg compute-node mode).
+OFFLINE = False
+OFFLINE_CACHE: Path | None = None
 # rankedlineage.dmp column order (after taxid, name):
 RL_COLS = ["species", "genus", "family", "order", "class", "phylum",
            "kingdom", "superkingdom"]
@@ -108,6 +115,9 @@ def download(url: str, dest: Path, retries: int = 3, timeout: int = 300,
     ever stalling, which would otherwise hold a worker hostage for hours
     on a multi-GB assembly.
     """
+    if OFFLINE:
+        raise FileNotFoundError(
+            f"--offline-cache miss: {url} -> {dest.name}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(retries):
         part = dest.parent / (dest.name + ".part")
@@ -243,7 +253,8 @@ def select_assemblies(rows: list[dict], levels: set[str],
                       covered_n: int = 0,
                       mark_unresolved: bool = True,
                       include_mags: bool = False,
-                      exclude_accs: set[str] | None = None) -> list[dict]:
+                      exclude_accs: set[str] | None = None,
+                      drop_unresolved: bool = False) -> list[dict]:
     """Filter to eligible assemblies, then sample.
 
     covered/covered_n implement gap-filling from a second source: rank
@@ -277,6 +288,8 @@ def select_assemblies(rows: list[dict], levels: set[str],
     exclude_accs = exclude_accs or set()
     keep = [r for r in rows
             if r.get("assembly_accession") not in exclude_accs
+            and r.get("assembly_accession", "").partition(".")[0]
+               not in exclude_accs
             and r.get("assembly_level") in levels
             and r.get("version_status") == "latest"
             and r.get("genome_rep") == "Full"
@@ -354,6 +367,13 @@ def select_assemblies(rows: list[dict], levels: set[str],
     else:
         candidates = [(None, [r]) for r in keep]
 
+    if drop_unresolved:
+        # keep only rank-resolved picks: _unresolved and _gap:* rows
+        # lack a real value for the selection rank (tol-v1 pass 1)
+        candidates = [(k, g) for k, g in candidates
+                      if k != "_unresolved"
+                      and not str(k).startswith("_gap:")]
+
     covered = covered or {}
 
     def quota(key):
@@ -407,6 +427,16 @@ def fetch_fasta_and_gff(row: dict, dest_dir: Path,
     ftp_dir = row["ftp_path"].replace("ftp://", "https://").rstrip("/")
     name = ftp_dir.rsplit("/", 1)[-1]
     acc = row["assembly_accession"]
+    if OFFLINE_CACHE is not None:
+        raw = OFFLINE_CACHE / "raw_genomes" / acc[:7]
+        fna, gff = raw / f"{acc}.fna.gz", raw / f"{acc}.gff.gz"
+        if not fna.exists():
+            raise FileNotFoundError(f"prefetch missing {fna}")
+        if not gff.exists():
+            if require_gff:
+                raise FileNotFoundError(f"prefetch missing {gff}")
+            gff = None
+        return fna, gff
     fna = dest_dir / f"{acc}.fna.gz"
     gff = dest_dir / f"{acc}.gff.gz"
     if not fna.exists():
@@ -1377,7 +1407,8 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
             # subsample each bucket to hit --boundary-frac. stats may be a
             # feature_stats dict (refseq tier) or a (frac, n_bnd, boff)
             # tuple (veupath tier).
-            if args.boundary_frac > 0:
+            bfrac = row.get("_bfrac", args.boundary_frac)
+            if bfrac > 0:
                 def _frac(st):
                     return None if st is None else \
                         (st["frac"] if isinstance(st, dict) else st[0])
@@ -1388,7 +1419,7 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
                         if _frac(c[3]) is None or
                         not 0 < _frac(c[3]) < 1]
                 n_b = min(len(mixed),
-                          round(args.boundary_frac * len(cands)))
+                          round(bfrac * len(cands)))
                 n_nb = min(len(pure), len(cands) - n_b)
                 cands = rng.sample(mixed, n_b) + rng.sample(pure, n_nb)
             frags.extend((seqid, s, e, frag, stats)
@@ -1399,10 +1430,62 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
                      f"{acc}.gff.gz", f"{acc}.gff.gz.part"):
             (gdir / name).unlink(missing_ok=True)
         # per-accession label caches are dead weight on the quota once
-        # the assembly is sliced
-        (cache / f"{acc}.veupathGenes.gtf.gz").unlink(missing_ok=True)
-        (cache / f"{acc}.chromAlias.txt").unlink(missing_ok=True)
-        (cache / f"{acc}.veupath_genes.json").unlink(missing_ok=True)
+        # the assembly is sliced (kept under --offline-cache: those are
+        # prefetched inputs shared across shards, not transient pulls)
+        if OFFLINE_CACHE is None:
+            (cache / f"{acc}.veupathGenes.gtf.gz").unlink(missing_ok=True)
+            (cache / f"{acc}.chromAlias.txt").unlink(missing_ok=True)
+            (cache / f"{acc}.veupath_genes.json").unlink(missing_ok=True)
+
+
+# --out-plan / --from-plan plan TSV schema: everything needed to
+# reconstruct a selected row for slicing plus the GTDB lineage the
+# pick was bucketed on (NCBI ranks re-resolve from species_taxid).
+PLAN_COLS = ["accession", "group", "seq_source", "rank_key",
+             "rank_unresolved", "nt_budget", "species_taxid",
+             "organism_name", "ftp_path"] + [f"gtdb_{r}" for r in RANKS]
+
+
+def write_plan(rows: list[dict], path: Path) -> None:
+    """Selection plan TSV consumed by --from-plan shard slices."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as pf:
+        w = csv.writer(pf, delimiter="\t")
+        w.writerow(PLAN_COLS)
+        for r in rows:
+            lin = r.get("_gtdb_lin") or {}
+            w.writerow([r["assembly_accession"], r["group"],
+                        r.get("_seq_source", "refseq"),
+                        r.get("_rank_key") or "",
+                        r.get("_rank_unresolved", "0"),
+                        r.get("_nt_budget", ""),
+                        r.get("species_taxid", ""),
+                        r.get("organism_name", ""),
+                        r.get("ftp_path", "")]
+                       + [lin.get(rk, "") for rk in RANKS])
+
+
+def load_plan(path: Path) -> list[dict]:
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as pf:
+        for r in csv.DictReader(pf, delimiter="\t"):
+            row = {"assembly_accession": r["accession"],
+                   "group": r["group"],
+                   "_seq_source": r.get("seq_source") or "refseq",
+                   "_rank_key": r.get("rank_key") or None,
+                   "species_taxid": r.get("species_taxid", ""),
+                   "organism_name": r.get("organism_name", ""),
+                   "ftp_path": r.get("ftp_path", "")}
+            if r.get("rank_unresolved") == "1":
+                row["_rank_unresolved"] = "1"
+            if (r.get("nt_budget") or "").isdigit():
+                row["_nt_budget"] = int(r["nt_budget"])
+            lin = {rk: r.get(f"gtdb_{rk}") or "" for rk in RANKS}
+            lin = {k: v for k, v in lin.items() if v}
+            if lin:
+                row["_gtdb_lin"] = lin
+            rows.append(row)
+    return rows
 
 
 def main():
@@ -1511,13 +1594,85 @@ def main():
                     help="existing corpus dir (fragments.fna + labels.tsv) to "
                          "extend incrementally: pre-populates covered rank "
                          "counts and skips already-sliced accessions")
+    ap.add_argument("--group-genus-floor", default="",
+                    help="comma map of per-group genus-floor quotas, "
+                         "e.g. 'bacteria=3,fungi=2': after the species "
+                         "pass, a second selection at rank=genus tops "
+                         "up genera under the floor (covered=species-"
+                         "pass genus counts); floor picks may be "
+                         "species-unresolved (tol-v1 pass 2)")
+    ap.add_argument("--group-boundary-frac", default="",
+                    help="comma map of per-group --boundary-frac "
+                         "overrides, e.g. 'bacteria=0.3,protozoa=0.4'")
+    ap.add_argument("--exclude-accessions", type=Path, default=None,
+                    help="file of assembly accessions (one per line, "
+                         "'#' comments ok, version optional) excluded "
+                         "from selection -- benchmark holdouts (plan "
+                         "2.5)")
+    ap.add_argument("--drop-unresolved", action="store_true",
+                    help="drop picks lacking a resolved value for the "
+                         "selection rank (_unresolved + _gap:* pools) "
+                         "instead of flagging them test-only; the "
+                         "tol-v1 species pass uses this so only "
+                         "name-resolved assemblies are kept")
+    ap.add_argument("--tol-profile", type=Path, default=None,
+                    help="declarative corpus profile JSON (e.g. "
+                         "configs/tol_v1_corpus.json): 'defaults' "
+                         "becomes argparse defaults, 'group_maps' "
+                         "becomes --group-* map defaults, and "
+                         "'include_accessions' pins accessions into "
+                         "the selection (explicit flags still win)")
+    ap.add_argument("--select-only", action="store_true",
+                    help="run selection, write the plan (see "
+                         "--out-plan), and exit before fetch/slice")
+    ap.add_argument("--out-plan", type=Path, default=None,
+                    help="write the final selection plan TSV "
+                         "(accession, group, seq_source, rank_key, "
+                         "rank_unresolved, nt_budget, species_taxid, "
+                         "organism_name, ftp_path, gtdb_* ranks)")
+    ap.add_argument("--from-plan", type=Path, default=None,
+                    help="skip selection: load assemblies from an "
+                         "--out-plan TSV and go straight to fetch/slice")
+    ap.add_argument("--shard", default=None, metavar="I/N",
+                    help="keep only assemblies where "
+                         "crc32(accession) %% N == I (0-based) for "
+                         "--from-plan shard slices across nodes")
+    ap.add_argument("--offline-cache", type=Path, default=None,
+                    help="use DIR as cache and forbid all network "
+                         "fetches: genomes resolve from "
+                         "DIR/raw_genomes/{acc:0:7}/{acc}.{fna,gff}.gz "
+                         "and summaries/taxdump/GTDB must already be "
+                         "cached there (gg compute-node mode)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
+    # --tol-profile resolves BEFORE parse_args so its values become
+    # defaults that explicit CLI flags still override.
+    pre_args, _ = ap.parse_known_args()
+    prof = {}
+    if pre_args.tol_profile:
+        prof = json.loads(pre_args.tol_profile.read_text())
+        ap.set_defaults(**prof.get("defaults", {}))
+        flag_of = {"one_per_rank": "group_one_per_rank",
+                   "per_rank_n": "group_per_rank_n",
+                   "genbank_rank": "group_genbank_rank",
+                   "genbank_n": "group_genbank_n",
+                   "nt_budget": "group_nt_budget",
+                   "levels": "group_levels",
+                   "genus_floor": "group_genus_floor",
+                   "boundary_frac": "group_boundary_frac"}
+        for mkey, fname in flag_of.items():
+            if prof.get("group_maps", {}).get(mkey):
+                ap.set_defaults(**{fname: ",".join(
+                    f"{g}={v}" for g, v in
+                    prof["group_maps"][mkey].items())})
     args = ap.parse_args()
+    if args.offline_cache:
+        global OFFLINE, OFFLINE_CACHE
+        OFFLINE, OFFLINE_CACHE = True, args.offline_cache
 
     rng = random.Random(args.seed)
     args.outdir.mkdir(parents=True, exist_ok=True)
-    cache = args.outdir / "_ncbi_cache"
+    cache = args.offline_cache or (args.outdir / "_ncbi_cache")
     # transient genome downloads. OMNIPHYL_GENOMES_DIR lets the runner put
     # them outside the persisted corpus dir (Kaggle captures everything
     # under /kaggle/working as kernel output -- leftover in-flight
@@ -1536,6 +1691,8 @@ def main():
         k: set(v.replace("|", ",").split(","))
         for k, v in parse_group_map(args.group_levels, str).items()
     }
+    grp_floor = parse_group_map(args.group_genus_floor, int)
+    grp_bfrac = parse_group_map(args.group_boundary_frac, float)
 
     base_accs: set[str] = set()
     base_rank_counts: dict[str, dict[str, int]] = defaultdict(
@@ -1565,15 +1722,31 @@ def main():
         print(f"base corpus: {len(base_accs)} accessions, "
               f"{base_n_frags} fragments loaded from {args.base_corpus}")
 
+    user_excl: set[str] = set()
+    if args.exclude_accessions:
+        for ln in args.exclude_accessions.read_text().splitlines():
+            ln = ln.strip()
+            if ln and not ln.startswith("#"):
+                user_excl.add(ln)
+        print(f"exclude-accessions: {len(user_excl)} "
+              f"<- {args.exclude_accessions}")
+    excl_all = base_accs | user_excl
+
+    # --from-plan rows carry their own _gtdb_lin columns; skipping the
+    # GTDB load also keeps plan shards from needing the release files.
     gtdb_map = (load_gtdb_taxonomy(cache, set(args.groups)
                                    | set(args.genbank_groups))
-                if args.gtdb else {})
+                if args.gtdb and not args.from_plan else {})
 
     # 1-2. summaries + selection (with GFF HEAD-check pre-filter)
     gb_groups = set(args.genbank_groups)
     gb_levels = set(args.genbank_levels.split(","))
     selected = []
-    for g in args.groups:
+    if args.from_plan:
+        selected = load_plan(args.from_plan)
+        print(f"from-plan: {len(selected)} assemblies "
+              f"<- {args.from_plan}")
+    for g in ([] if args.from_plan else args.groups):
         g_rank = grp_rank.get(g, args.one_per_rank)
         g_per_n = grp_n.get(g, args.per_rank_n)
         g_gb_rank = grp_gb_rank.get(g, g_rank)
@@ -1593,7 +1766,37 @@ def main():
                                 covered=init_cov if init_cov else None,
                                 covered_n=0,
                                 include_mags=args.include_mags,
-                                exclude_accs=base_accs)
+                                exclude_accs=excl_all,
+                                drop_unresolved=args.drop_unresolved)
+        g_floor = grp_floor.get(g)
+        if g_floor:
+            # genus-floor pass (tol-v1 pass 2): top up genera under
+            # the floor from the same RefSeq pool; species-pass picks
+            # count as covered so only under-floor genera draw picks.
+            need_tids = {r.get("species_taxid") for r in sel
+                         if r.get("species_taxid")
+                         and not r.get("_gtdb_lin")}
+            sel_tmap = (resolve_taxonomy(need_tids, cache)
+                        if need_tids else {})
+            cov_g: dict[str, int] = {}
+            for r in sel:
+                lin = (r.get("_gtdb_lin")
+                       or sel_tmap.get(r.get("species_taxid", ""), {}))
+                gv = lin.get("genus")
+                if gv:
+                    cov_g[gv] = cov_g.get(gv, 0) + 1
+            fl_sel = select_assemblies(
+                rows, g_lvls, "genus", rng, skipped, args.workers,
+                tax_resolver=resolve_taxonomy, cache=cache,
+                per_rank_n=g_floor, require_gff=args.require_gff,
+                covered=cov_g, covered_n=0,
+                include_mags=args.include_mags,
+                exclude_accs=excl_all)
+            for r in fl_sel:
+                r["_floor"] = "1"
+            sel.extend(fl_sel)
+            print(f"  {g}: genus floor {g_floor}/genus -> "
+                  f"+{len(fl_sel)}")
         n_refseq = len(sel)
         n_gb = 0
         if g in gb_groups:
@@ -1607,7 +1810,9 @@ def main():
             cov_counts: dict[str, int] = defaultdict(int, gb_init_cov)
             if g_gb_rank == g_rank:
                 for r in sel:
-                    if "_rank_key" in r:
+                    # floor picks carry genus rank keys; counting them
+                    # at the species rank would pollute coverage
+                    if ("_rank_key" in r and not r.get("_floor")):
                         cov_counts[r["_rank_key"]] += 1
             else:
                 sel_tids = {r.get("species_taxid") for r in sel
@@ -1631,7 +1836,7 @@ def main():
                 covered=dict(cov_counts), covered_n=args.genbank_extra,
                 mark_unresolved=False,
                 include_mags=args.include_mags,
-                exclude_accs=base_accs)
+                exclude_accs=excl_all)
             for r in gb_sel:
                 r["_seq_source"] = "genbank"
             n_gb = len(gb_sel)
@@ -1639,12 +1844,60 @@ def main():
         for r in sel:
             r["_nt_budget"] = (args.group_nt_total // len(sel)
                                if args.group_nt_total and sel else g_nt)
+            r["_bfrac"] = grp_bfrac.get(g, args.boundary_frac)
         tag = "GFF required" if args.require_gff else "GFF optional"
         print(f"{g} (rank={g_rank}, n={g_per_n}, nt={g_nt}): "
               f"{len(rows)} assemblies -> {n_refseq} selected"
               + (f" (+{n_gb} genbank)" if g in gb_groups else "")
               + f" ({tag})")
         selected.extend(sel)
+
+    # pinned accessions (tol-profile include_accessions: host anchors
+    # that must survive selection regardless of the rank lottery)
+    if prof.get("include_accessions") and not args.from_plan:
+        have = {r["assembly_accession"] for r in selected}
+        for ent in prof["include_accessions"]:
+            ent = ent if isinstance(ent, dict) else {"accession": ent}
+            acc = ent["accession"]
+            if acc in have:
+                continue
+            found = None
+            for g in ([ent["group"]] if ent.get("group")
+                      else args.groups):
+                found = next((r for r in load_summary(g, cache)
+                              if r["assembly_accession"] == acc), None)
+                if found:
+                    break
+            if found is None:
+                print(f"  include-accession {acc}: not found",
+                      file=sys.stderr)
+                continue
+            if ent.get("nt_budget"):
+                found["_nt_budget"] = int(ent["nt_budget"])
+            if ent.get("boundary_frac") is not None:
+                found["_bfrac"] = float(ent["boundary_frac"])
+            selected.append(found)
+            have.add(acc)
+            print(f"  include-accession {acc} pinned "
+                  f"({found['group']})")
+
+    if args.out_plan or args.select_only:
+        plan_path = (args.out_plan
+                     or args.outdir / "tol_v1_selection.tsv")
+        write_plan(selected, plan_path)
+        print(f"wrote selection plan ({len(selected)} assemblies) "
+              f"-> {plan_path}")
+    if args.select_only:
+        return
+    if args.shard:
+        i_s, n_s = args.shard.split("/", 1)
+        si, sn = int(i_s), int(n_s)
+        if not 0 <= si < sn:
+            raise SystemExit(f"--shard needs 0 <= I < N: {args.shard}")
+        selected = [r for r in selected
+                    if zlib.crc32(r["assembly_accession"].encode())
+                    % sn == si]
+        print(f"shard {si}/{sn}: {len(selected)} assemblies")
 
     # 3. taxonomy labels (resolved for all selected upfront so the
     #    per-accession workers return fully-labelled records)

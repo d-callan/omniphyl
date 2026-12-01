@@ -1,0 +1,104 @@
+{
+  "schema": "omniphyl-tol-corpus-v1",
+  "defaults": {
+    "groups": ["archaea", "bacteria", "fungi", "invertebrate", "plant",
+               "protozoa", "vertebrate_mammalian", "vertebrate_other",
+               "viral"],
+    "one_per_rank": "species",
+    "per_rank_n": 2,
+    "levels": "Complete Genome,Chromosome",
+    "genbank_levels": "Complete Genome,Chromosome,Scaffold,Contig",
+    "nt_budget": 30000,
+    "boundary_frac": 0.3,
+    "frag_len_min": 500,
+    "frag_len_max": 500,
+    "max_amb_frac": 0.05,
+    "require_gff": true,
+    "gtdb": true,
+    "include_mags": true,
+    "drop_unresolved": true,
+    "veupath": true,
+    "veupath_groups": ["protozoa"],
+    "genbank_groups": ["archaea", "bacteria", "fungi", "plant",
+                       "protozoa", "viral"]
+  },
+  "group_maps": {
+    "one_per_rank": {
+      "plant": "genus",
+      "invertebrate": "genus",
+      "vertebrate_other": "genus",
+      "vertebrate_mammalian": "genus"
+    },
+    "per_rank_n": {
+      "vertebrate_other": 1
+    },
+    "genus_floor": {
+      "bacteria": 3,
+      "fungi": 2
+    },
+    "nt_budget": {
+      "bacteria": 30000,
+      "archaea": 45000,
+      "viral": 25000,
+      "protozoa": 100000,
+      "fungi": 75000,
+      "plant": 200000,
+      "invertebrate": 200000,
+      "vertebrate_other": 200000,
+      "vertebrate_mammalian": 225000
+    },
+    "genbank_rank": {
+      "bacteria": "family",
+      "archaea": "genus",
+      "fungi": "genus",
+      "plant": "family",
+      "protozoa": "species",
+      "viral": "species"
+    },
+    "genbank_n": {
+      "bacteria": 1,
+      "archaea": 2,
+      "fungi": 1,
+      "plant": 1,
+      "protozoa": 1,
+      "viral": 1
+    },
+    "levels": {
+      "bacteria": "Complete Genome|Chromosome|Scaffold",
+      "archaea": "Complete Genome|Chromosome|Scaffold|Contig",
+      "viral": "Complete Genome|Chromosome|Scaffold",
+      "protozoa": "Complete Genome|Chromosome|Scaffold|Contig",
+      "fungi": "Complete Genome|Chromosome|Scaffold|Contig",
+      "plant": "Complete Genome|Chromosome|Scaffold",
+      "invertebrate": "Complete Genome|Chromosome|Scaffold",
+      "vertebrate_other": "Complete Genome|Chromosome|Scaffold",
+      "vertebrate_mammalian": "Complete Genome|Chromosome|Scaffold"
+    },
+    "boundary_frac": {
+      "bacteria": 0.3,
+      "archaea": 0.3,
+      "viral": 0.3,
+      "protozoa": 0.4,
+      "fungi": 0.4,
+      "plant": 0.4,
+      "invertebrate": 0.4,
+      "vertebrate_other": 0.4,
+      "vertebrate_mammalian": 0.4
+    }
+  },
+  "include_accessions": [
+    {"accession": "GCF_000001405.40", "group": "vertebrate_mammalian",
+     "nt_budget": 500000},
+    {"accession": "GCF_009914755.1", "group": "vertebrate_mammalian",
+     "nt_budget": 500000},
+    {"accession": "GCF_000001635.27", "group": "vertebrate_mammalian",
+     "nt_budget": 500000}
+  ],
+  "notes": [
+    "Plan 2 sec 2.1/2.2.1: species x2 on resolved names (drop_unresolved) with genus-floor top-up 3/genus bacteria + 2/genus fungi; plant/invertebrate/vertebrate* use genus rank since eukaryotic species pass would over-split model-organism strains.",
+    "boundary_frac 0.4 on euk groups is the interim uniform-sampler stratification; replaced by slice_euk_stratified quotas (35/25/20/20) once that lands (plan sec 2.3).",
+    "viral nt_budget 25000 is the cap; the min(2*genome_len) effective cap + small-virus dedup lands with plan sec 2.4.",
+    "include_accessions pins host anchors: GRCh38.p14, T2T-CHM13v2.0, GRCm39 at 1000 windows (500 kb); other anchors (rat/pig/cow/dog) fall under the mammalian group budget and may be added here with pinned accessions.",
+    "excluded benchmark accessions pass via --exclude-accessions configs/benchmark_exclusion_accessions.txt at select-only time, not in this file."
+  ]
+}
