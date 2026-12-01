@@ -27,6 +27,7 @@ srun --ntasks-per-node=8 bash -c '
   $PY $OMNIPHYL/scripts/fetch_refseq_corpus.py \
     --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
     --offline-cache $TOL/cache \
+    --tol-profile $OMNIPHYL/configs/tol_v1_corpus.json \
     --outdir $TOL/corpus_v1/shards/shard_$i \
     --workers 18 --pfam-hmms \
     --pfam-hmm-path $TOL/cache/Pfam-A.hmm
