@@ -486,6 +486,18 @@ DOMAIN_RE = re.compile(
     r"(?:InterPro:IPR\d+|(?:PFAM|Pfam):PF\d+|CDD:\d+"
     r"|COG:COG\d+|TIGRFAM:TIGR\d+|PROSITE:PS\d+)")
 
+# Transposable-element ORFs carry a CDS signal the model should not
+# learn as host gene structure: their 'coding' head label is masked to
+# NA (plan sec 2.3). Detection is deterministic -- GFF attribute text
+# (product/gene/Note fields) plus a small set of canonical TE Pfam
+# domains on the CDS record.
+TE_ATTR_RE = re.compile(
+    r"transpos|retrotranspos|reverse[-_ ]?transcript|retroelement"
+    r"|insertion sequence|mobile element|integrase"
+    r"|copia|gypsy|long terminal repeat", re.I)
+TE_PFAM_DOMAINS = {"PF00078", "PF00665", "PF00075", "PF03732",
+                   "PF01609", "PF07727"}
+
 
 def load_gff_features(gff_path: Path) -> dict[str, dict]:
     """seqid -> {cds, exon, mrna, rna interval lists; cds_recs;
@@ -515,7 +527,7 @@ def load_gff_features(gff_path: Path) -> dict[str, dict]:
     """
     feats: dict[str, dict] = defaultdict(
         lambda: {"cds": [], "exon": [], "mrna": [], "rna": [],
-                 "cds_recs": [], "gcodes": Counter()})
+                 "cds_recs": [], "te_cds": [], "gcodes": Counter()})
     opener = gzip.open if str(gff_path).endswith(".gz") else open
     with opener(gff_path, "rt", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -550,6 +562,10 @@ def load_gff_features(gff_path: Path) -> dict[str, dict]:
                         except ValueError:
                             pass
                 domains = DOMAIN_RE.findall(attrs)
+                dom_ids = {d.rsplit(":", 1)[-1] for d in domains}
+                if (TE_ATTR_RE.search(attrs)
+                        or dom_ids & TE_PFAM_DOMAINS):
+                    feats[seqid]["te_cds"].append((start, end))
                 try:
                     phase = int(phase)
                 except ValueError:
@@ -558,7 +574,7 @@ def load_gff_features(gff_path: Path) -> dict[str, dict]:
                     (start, end, strand, phase,
                      parent or protein, domains))
     for f in feats.values():
-        for k in ("cds", "exon", "mrna", "rna"):
+        for k in ("cds", "exon", "mrna", "rna", "te_cds"):
             f[k].sort()
         _derive_transcript_features(f)
     return feats
@@ -721,9 +737,14 @@ def feature_stats(feats: dict, seqid: str, frag_start: int,
             if frag_start < a < frag_end:
                 flags |= 8
                 break
+    # te_orf: >=half the window is TE-annotated CDS -- the window's
+    # coding head is untrustworthy (masked to NA at emit time)
+    te_frac = (overlap_bases(f["te_cds"], frag_start, frag_end) / flen
+               if f.get("te_cds") else 0.0)
     return {"frac": frac, "n_bnd": n_bnd, "boff": boff,
             "intron": intron, "rna": rna, "frame": frame,
-            "flags": flags, "domains": sorted(domains)}
+            "flags": flags, "domains": sorted(domains),
+            "te_orf": frac >= 0.1 and te_frac >= 0.5}
 
 
 def coding_stats(seqid: str, frag_start: int, frag_end: int,
@@ -1499,6 +1520,58 @@ def annotate_fragments_pfam(frag_path: Path, lab_path: Path,
     return n_pairs
 
 
+# Eukaryotic window quotas (plan sec 2.3): mixed CDS/boundary windows
+# and intron windows are rare under uniform draws but carry most of the
+# splice/edge signal; uniform 0.3 boundary_frac cannot express the
+# 4-strata split, so euk groups oversample then quota-fill.
+EUK_STRATA = {"cds": 0.35, "boundary": 0.25,
+              "intron_ncrna": 0.20, "intergenic": 0.20}
+EUK_GROUPS = {"protozoa", "fungi", "plant", "invertebrate",
+              "vertebrate_mammalian", "vertebrate_other"}
+STRAT_OVER = 4
+
+
+def euk_stratum(stats) -> str:
+    """Strata bucket for a window's feature_stats dict (non-dict stats
+    -- veupath tuple tier -- cannot stratify and land in intergenic)."""
+    if not isinstance(stats, dict):
+        return "intergenic"
+    frac = stats.get("frac") or 0.0
+    if frac >= 0.9:
+        return "cds"
+    if frac > 0:
+        return "boundary"
+    if (stats.get("intron") or 0) + (stats.get("rna") or 0) >= 0.5:
+        return "intron_ncrna"
+    return "intergenic"
+
+
+def stratified_pick(cands: list, n_win: int, rng) -> list:
+    """Quota-fill n_win windows by euk stratum; tag stats['stratum'].
+
+    Under-filled strata (intronless genomes, unannotated contigs)
+    release their quota to remaining pools in EUK_STRATA order so the
+    assembly still emits its full budget.
+    """
+    pools: dict[str, list] = defaultdict(list)
+    for c in cands:
+        pools[euk_stratum(c[3])].append(c)
+    sel = []
+    for st, quota in EUK_STRATA.items():
+        pool = pools[st]
+        rng.shuffle(pool)
+        take = min(len(pool), round(quota * n_win))
+        sel.extend(pool[:take])
+        pools[st] = pool[take:]
+    rest = [c for st in EUK_STRATA for c in pools[st]]
+    rng.shuffle(rest)
+    sel.extend(rest[: max(0, n_win - len(sel))])
+    for _s, _e, _f, st_d in sel:
+        if isinstance(st_d, dict):
+            st_d["stratum"] = euk_stratum(st_d)
+    return sel
+
+
 def slice_assembly(row: dict, gdir: Path, args, cache: Path):
     """Fetch one assembly, slice its nt-budgeted fragments, delete sources.
 
@@ -1540,8 +1613,18 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
             # records (default 1 when the GFF lacks CDS or declares none)
             gc_votes = feats.get(seqid, {}).get("gcodes")
             gcode = (gc_votes.most_common(1)[0][0] if gc_votes else 1)
-            seq_meta[seqid] = (replicon_of(hdr, row["group"]), gcode)
+            rep = replicon_of(hdr, row["group"])
+            seq_meta[seqid] = (rep, gcode)
             seq_budget = round(acc_budget * len(seq) / total_len)
+            if rep in ("mitochondrion", "plastid"):
+                # organelle floor (plan sec 2.3): >= 2 windows per
+                # organelle replicon regardless of proportional share
+                # (a 16 kb mito on a 3 Gb genome rounds to ~0)
+                seq_budget = max(seq_budget,
+                                 min(2 * args.frag_len_max, acc_budget))
+            # >2x coverage is pure duplication -- caps tiny genomes
+            # (small viruses, organelles) at their information content
+            seq_budget = min(seq_budget, 2 * len(seq))
             if veu:
                 iv = veupath_intervals(veu, alias_groups, seqid)
                 if iv is None:
@@ -1551,17 +1634,32 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
                     stats_of = lambda s, e: coding_stats_iv(iv, s, e)
             else:
                 stats_of = lambda s, e: feature_stats(feats, seqid, s, e)
+            over = (STRAT_OVER
+                    if (args.euk_stratified
+                        and row["group"] in EUK_GROUPS)
+                    else 1)
             cands = [(s, e, frag, stats_of(s, e))
                      for s, e, frag in slice_fragments(
                          seq, args.frag_len_min, args.frag_len_max,
-                         seq_budget, args.max_amb_frac, rng)]
+                         seq_budget * over, args.max_amb_frac, rng)]
+            # identical windows are pure duplication (small-virus and
+            # repeat-heavy genomes saturate fast at the 2x cap)
+            seen_frag: set[str] = set()
+            cands = [c for c in cands
+                     if c[2] not in seen_frag
+                     and not seen_frag.add(c[2])]
             # Boundary stratification: mixed windows (0 < frac < 1) are
             # rare under uniform sampling but carry the candidacy signal;
             # subsample each bucket to hit --boundary-frac. stats may be a
             # feature_stats dict (refseq tier) or a (frac, n_bnd, boff)
             # tuple (veupath tier).
             bfrac = row.get("_bfrac", args.boundary_frac)
-            if bfrac > 0:
+            if over > 1 and cands and isinstance(cands[0][3], dict):
+                n_win = max(1, round(
+                    seq_budget / ((args.frag_len_min
+                                   + args.frag_len_max) / 2)))
+                cands = stratified_pick(cands, n_win, rng)
+            elif bfrac > 0:
                 def _frac(st):
                     return None if st is None else \
                         (st["frac"] if isinstance(st, dict) else st[0])
@@ -1669,6 +1767,11 @@ def main():
     ap.add_argument("--frag-len-min", type=int, default=500)
     ap.add_argument("--frag-len-max", type=int, default=500)
     ap.add_argument("--max-amb-frac", type=float, default=0.05)
+    ap.add_argument("--euk-stratified", action="store_true",
+                    help="eukaryotic groups oversample x%d and quota-"
+                         "fill strata (cds/boundary/intron_ncrna/"
+                         "intergenic per sec 2.3) instead of the "
+                         "uniform boundary-frac mix" % STRAT_OVER)
     ap.add_argument("--boundary-frac", type=float, default=0.0,
                     help="target fraction of emitted fragments containing a "
                          "CDS boundary (mixed windows); 0 = uniform sampling. "
@@ -2193,7 +2296,10 @@ def main():
                                       if boff is not None else "")
                             intr_s = rna_s = frame_s = flag_s = dom_s = "NA"
                         cod = ("NA" if stats is None else
-                               "coding" if frac >= 0.5 else "non-coding")
+                               "NA" if (isinstance(stats, dict)
+                                        and stats.get("te_orf"))
+                               else "coding" if frac >= 0.5
+                               else "non-coding")
                         rep_s, gcode_i = seq_meta.get(
                             seqid, ("nuclear_or_chrom", 1))
                         w.writerow(
