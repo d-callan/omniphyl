@@ -65,6 +65,8 @@ import sys
 import tarfile
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1278,37 +1280,103 @@ def load_gtdb_metadata(cache: Path,
 # ICTV VMR fallback for viral rank bucketing: GTDB covers bacteria/
 # archaea only, so viral rows without a rankedlineage value for the
 # selection rank would otherwise pool under _unresolved (plan sec 2.2).
-# The prefetch job drops the release CSV at <cache>/ictv_vmr.csv; the
-# URL constant documents the fetch for ad-hoc runs (URL may drift with
-# MSL releases -- a stale URL degrades to {} and lineage-only grouping).
-ICTV_VMR_URL = "https://ictv.global/msl/current/vmr.csv"
+# ICTV moved MSL releases to a Drupal site: /msl/current 301s to a
+# versioned .xlsx and no CSV is published. urllib follows the redirect;
+# _xlsx_dicts parses it stdlib-only. A stale URL/parse failure degrades
+# to {} and rankedlineage-only viral grouping, same as before.
+ICTV_VMR_URL = "https://ictv.global/msl/current"
 ICTV_RANK_COLS = {"realm": "domain", "phylum": "phylum",
                   "class": "class", "order": "order",
                   "family": "family", "genus": "genus",
                   "species": "species"}
 
 
+_XLSX_NS = ("{http://schemas.openxmlformats.org"
+           "/spreadsheetml/2006/main}")
+_XLSX_RNS = ("{http://schemas.openxmlformats.org"
+             "/officeDocument/2006/relationships}")
+
+
+def _xlsx_dicts(p: Path, sheet: str) -> list[dict]:
+    """read one sheet of an .xlsx (zip of XML) into header-keyed dicts.
+
+    stdlib-only: openpyxl/pandas aren't installed in the run env and
+    ICTV publishes the MSL release .xlsx-only since their site rework.
+    """
+    ns = _XLSX_NS
+    with zipfile.ZipFile(p) as z:
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rid = {s.get("name"): s.get(_XLSX_RNS + "id")
+               for s in wb.iter(ns + "sheet")}[sheet]
+        target = {r.get("Id"): r.get("Target") for r in rels}[rid]
+        if not target.startswith("xl/"):
+            target = "xl/" + target
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            for si in ET.fromstring(z.read("xl/sharedStrings.xml")):
+                shared.append("".join(t.text or ""
+                                       for t in si.iter(ns + "t")))
+        rows: list[list[str]] = []
+        with z.open(target) as f:
+            for _ev, el in ET.iterparse(f, events=("end",)):
+                if el.tag != ns + "row":
+                    continue
+                vals: dict[int, str] = {}
+                for c in el:
+                    j = 0
+                    for ch in c.get("r", ""):
+                        if ch.isalpha():
+                            j = j * 26 + ord(ch) - 64
+                        else:
+                            break
+                    j -= 1
+                    v = c.find(ns + "v")
+                    txt = v.text if v is not None and v.text else ""
+                    if c.get("t") == "s" and txt:
+                        txt = shared[int(txt)]
+                    if j >= 0:
+                        vals[j] = txt
+                rows.append([vals.get(j, "") for j in
+                             range(max(vals) + 1 if vals else 0)])
+                el.clear()
+    if not rows:
+        return []
+    header = rows[0]
+    return [dict(zip(header, vals)) for vals in rows[1:]]
+
+
 def load_ictv(cache: Path) -> dict[str, dict]:
-    """lower-case species name -> {rank: name} from the ICTV VMR CSV."""
-    p = next((cache / n for n in ("ictv_vmr.csv", "vmr.csv")
-              if (cache / n).exists()), cache / "ictv_vmr.csv")
+    """lower-case species name -> {rank: name} from the ICTV MSL."""
+    p = next((cache / n for n in ("ictv_vmr.xlsx", "ictv_vmr.csv",
+                                  "vmr.csv") if (cache / n).exists()),
+             cache / "ictv_vmr.xlsx")
     if not p.exists():
         try:
             download(ICTV_VMR_URL, p)
         except Exception as e:
-            print(f"  ICTV VMR unavailable ({e}); viral selection uses "
+            print(f"  ICTV MSL unavailable ({e}); viral selection uses "
                   "rankedlineage only", file=sys.stderr)
             return {}
+    try:
+        if p.suffix == ".xlsx":
+            rows = _xlsx_dicts(p, "MSL")
+        else:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                rows = list(csv.DictReader(f))
+    except Exception as e:
+        print(f"  ICTV MSL unreadable ({e}); viral selection uses "
+              "rankedlineage only", file=sys.stderr)
+        return {}
     out: dict[str, dict] = {}
-    with open(p, encoding="utf-8", errors="replace") as f:
-        for row in csv.DictReader(f):
-            lower = {k.strip().lower(): v for k, v in row.items()}
-            rec = {rank: lower[col].strip()
-                   for col, rank in ICTV_RANK_COLS.items()
-                   if lower.get(col, "").strip()}
-            sp = rec.get("species")
-            if sp:
-                out[sp.lower()] = rec
+    for row in rows:
+        lower = {k.strip().lower(): v for k, v in row.items() if k}
+        rec = {rank: lower[col].strip()
+               for col, rank in ICTV_RANK_COLS.items()
+               if lower.get(col, "").strip()}
+        sp = rec.get("species")
+        if sp:
+            out[sp.lower()] = rec
     return out
 
 
