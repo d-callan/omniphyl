@@ -36,6 +36,7 @@ REGIME_TARGET = {
 GROUP_REGIME = {
     "bacteria": "prokaryote", "archaea": "prokaryote",
     "protozoa": "protist", "viral": "virus", "plant": "plant",
+    "fungi": "fungi_ir",  # SPECIES_REGIME overrides for S. cerevisiae
     "invertebrate": "invertebrate",
     "vertebrate_other": "vertebrate",
     "vertebrate_mammalian": "vertebrate",
