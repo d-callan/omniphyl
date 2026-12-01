@@ -8,6 +8,7 @@
 # (plan sec 5): metrics.json + REPORT.md under
 # $WORK/omniphyl-tol/artifacts/eval_report/.
 set -euo pipefail
+module load gcc cuda python3
 
 OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}

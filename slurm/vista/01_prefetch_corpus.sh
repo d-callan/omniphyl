@@ -7,6 +7,7 @@
 # Submit: sbatch -p gg -N 1 -n 1 -t 24:00:00 -A $TACC_PROJECT \
 #          --wrap "bash slurm/vista/01_prefetch_corpus.sh"
 set -euo pipefail
+module load gcc cuda python3
 
 OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}

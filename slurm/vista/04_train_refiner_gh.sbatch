@@ -9,6 +9,7 @@
 # 2 GH200s, then 2-node refiner training, then the hardware-portable
 # omniphyl_tol_v1_bundled.pt export.
 set -euo pipefail
+module load gcc cuda python3
 
 OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}

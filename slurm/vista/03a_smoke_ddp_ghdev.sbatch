@@ -9,6 +9,7 @@
 # propagation, NCCL over the gh fabric, and per-GPU throughput with a
 # tiny epoch budget on the real packed corpus.
 set -euo pipefail
+module load gcc cuda python3
 
 OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}

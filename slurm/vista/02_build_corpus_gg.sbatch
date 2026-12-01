@@ -8,6 +8,7 @@
 # 3 Grace-Grace nodes = 432 ARM64 cores (plan sec 4.3). Fully offline:
 # every file resolves from $TOL/cache/raw_genomes prefetched in 01.
 set -euo pipefail
+module load gcc cuda python3
 
 OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}

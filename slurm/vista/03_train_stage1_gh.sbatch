@@ -8,6 +8,7 @@
 # training on 4 x GH200 (plan sec 4.4): ~8.4M windows, 30 epochs,
 # ~4.5-6.5 min/epoch -> ~22 SUs expected. Run 03a smoke first.
 set -euo pipefail
+module load gcc cuda python3
 
 OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}
