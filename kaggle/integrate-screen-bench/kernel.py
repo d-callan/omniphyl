@@ -32,9 +32,12 @@ Reads are capped at CAP_PAIRS pairs per run before screening. This is
 a RUNTIME knob, not memory: cluster_reads_streamed keeps the k-mer
 index on disk in 64 hash partitions (v1 OOM'd at 14M pairs when it
 was all-in-RAM), clustering is globally exact, so full-depth runs are
-safe but slow (~1h+/run at 15-20M pairs). 3M pairs keeps the kernel
-under ~4h while still ~5x the shallow run. Set CAP_PAIRS = None for
-full depth.
+safe but slow. Runs are ordered by effective cap (light first) and
+bench_report is rewritten after every run, so a 12h timeout still
+yields partial results -- v6 was SIGKILL'd at 12h inside
+cluster_reads_streamed on the 10M-pair RNA run; that override is
+now 5M and the deep run goes last. Set CAP_PAIRS = None for full
+depth.
 
 Datasets:
   - daniellecallan/omniphyl-v6-ckpts  (w64_e15_best.pt base model)
@@ -123,11 +126,13 @@ def dl(url: str, dest: Path, tries: int = 5) -> None:
 CAP_PAIRS = 3_000_000
 
 # per-run overrides: the metatranscriptomic run is the OOM-pathology
-# case -- screen it ~3x deeper than the panel default so the
-# benchmark still stresses the deep-coverage edge pass instead of
-# only the easy prefix. Mounted prep FASTQs are 3M-pair prefixes, so
-# any cap > CAP_PAIRS falls back to download+cap.
-CAP_OVERRIDES = {"ERR11474981": 10_000_000}
+# case -- screen it deeper than the panel default so the benchmark
+# still stresses the deep-coverage edge pass instead of only the
+# easy prefix. Mounted prep FASTQs are 3M-pair prefixes, so any cap
+# > CAP_PAIRS falls back to download+cap. v6 proved 10M pairs does
+# not fit the 12h wall (SIGKILL inside clustering); 5M still stresses
+# the deep edge while leaving ~9h after the 3M-capped runs.
+CAP_OVERRIDES = {"ERR11474981": 5_000_000}
 
 
 def cap_fastq(src: Path, dest: Path, max_pairs: int | None = CAP_PAIRS
@@ -222,12 +227,45 @@ def match(rows: list[dict], taxon: str) -> tuple[str, str]:
     return ("genus", best) if best else ("none", "")
 
 
+def write_report() -> None:
+    """(Re)write bench_report.{tsv,md} from report_rows -- called after
+    every run so a Kaggle 12h timeout still leaves partial results."""
+    cols = ["run_accession", "study_id", "library_source",
+            "expected_taxon", "expected_table", "verdict", "detail",
+            "alert_level", "n_hits", "n_indicators", "extra_hits",
+            "notes"]
+    with open(WORK / "bench_report.tsv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, delimiter="\t")
+        w.writeheader()
+        w.writerows(report_rows)
+    with open(WORK / "bench_report.md", "w") as fh:
+        fh.write("# INTEGRATE screen benchmark\n\n"
+                 "PRJEB62473 ground truth vs `omniphyl screen` "
+                 f"(model={os.path.basename(MODEL)})\n\n"
+                 "| run | study | lib | expected | table | verdict | "
+                 "alert | detail |\n|---|---|---|---|---|---|---|---|\n")
+        for r in report_rows:
+            fh.write(f"| {r['run_accession']} | {r['study_id']} | "
+                     f"{r['library_source']} | {r['expected_taxon']} | "
+                     f"{r['expected_table']} | **{r['verdict']}** | "
+                     f"{r['alert_level']} | {r['detail']} |\n")
+        fh.write("\nextra_hits in bench_report.tsv are candidate FPs but "
+                 "may be genuine co-infections / pathogens outside the "
+                 "~15-assay diagnostic panel.\n")
+
+
 report_rows = []
 urls = {}
-for t in csv.DictReader(open(TRUTH), delimiter="\t"):
+truth_rows = sorted(
+    csv.DictReader(open(TRUTH), delimiter="\t"),
+    # light caps first; the deep RNA run goes LAST so a timeout still
+    # completes the diagnostic-verdict arms before the stress arm
+    key=lambda t: CAP_OVERRIDES.get(t["run_accession"], CAP_PAIRS))
+for t in truth_rows:
     run, exp, exp_tab = t["run_accession"], t["expected_taxon"], t["expected_table"]
     u1, u2 = t["fastq_ftp"].split(";")
     urls[run] = (u1, u2)
+    t0 = time.monotonic()
     print(f"== {run} ({t['study_id']}, {t['library_source']}, "
           f"expect {exp} in {exp_tab})", flush=True)
     fq1c, fq2c = capped_pair(run, u1, u2)
@@ -279,7 +317,9 @@ for t in csv.DictReader(open(TRUTH), delimiter="\t"):
         "detail": detail, "alert_level": alert,
         "n_hits": len(hits), "n_indicators": len(inds),
         "extra_hits": ";".join(extra), "notes": t["notes"]})
-    print(f"   -> {verdict} {detail} (alert={alert})", flush=True)
+    print(f"   -> {verdict} {detail} (alert={alert}) "
+          f"[{(time.monotonic() - t0) / 60:.1f} min]", flush=True)
+    write_report()
 
 # --- cap-sweep arm ------------------------------------------------
 # Re-run the shallowest run with the old 64-read member cap. Verdicts
@@ -307,28 +347,6 @@ report_rows.append({
 print(f"== cap-sweep {SWEEP_RUN}: "
       f"{'MATCH' if not sweep_diff else 'DIFF ' + str(sweep_diff)}",
       flush=True)
-
-cols = ["run_accession", "study_id", "library_source", "expected_taxon",
-        "expected_table", "verdict", "detail", "alert_level",
-        "n_hits", "n_indicators", "extra_hits", "notes"]
-with open(WORK / "bench_report.tsv", "w", newline="") as fh:
-    w = csv.DictWriter(fh, fieldnames=cols, delimiter="\t")
-    w.writeheader()
-    w.writerows(report_rows)
-
-with open(WORK / "bench_report.md", "w") as fh:
-    fh.write("# INTEGRATE screen benchmark\n\n"
-             "PRJEB62473 ground truth vs `omniphyl screen` "
-             f"(model={os.path.basename(MODEL)})\n\n"
-             "| run | study | lib | expected | table | verdict | "
-             "alert | detail |\n|---|---|---|---|---|---|---|---|\n")
-    for r in report_rows:
-        fh.write(f"| {r['run_accession']} | {r['study_id']} | "
-                 f"{r['library_source']} | {r['expected_taxon']} | "
-                 f"{r['expected_table']} | **{r['verdict']}** | "
-                 f"{r['alert_level']} | {r['detail']} |\n")
-    fh.write("\nextra_hits in bench_report.tsv are candidate FPs but may "
-             "be genuine co-infections / pathogens outside the ~15-assay "
-             "diagnostic panel.\n")
+write_report()
 
 print("done -> bench_report.{tsv,md}")

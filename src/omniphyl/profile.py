@@ -24,6 +24,7 @@ import heapq
 import json
 import shutil
 import tempfile
+import time
 from array import array
 from collections import defaultdict
 from collections.abc import Iterator
@@ -437,6 +438,7 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
         pfs = [open(tmp / f"kp{p}.bin", "wb")
                for p in range(n_partitions)]
         n_raw = raw_bp = n_masked = masked_bp = rid = 0
+        t_pass = t0 = time.monotonic()
         for ids, seqs in _read_blocks(inputs, reads2, read_block):
             blk_bp = sum(len(s) for s in seqs)
             n_raw += len(ids)
@@ -456,10 +458,17 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                     for p, grp in groupby_parts(rec, n_partitions):
                         grp.tofile(pfs[p])
                 rid += 1
+                if verbose and rid % 2_000_000 == 0:
+                    print(f"  cluster p1: {rid:,} reads "
+                          f"({time.monotonic() - t_pass:.0f}s)",
+                          flush=True)
         for f in pfs:
             f.close()
         stats.update(n_raw=n_raw, raw_bp=raw_bp, n_masked=n_masked,
                      masked_bp=masked_bp, n_reads=rid)
+        if verbose:
+            print(f"  cluster p1 done: {rid:,} reads in "
+                  f"{time.monotonic() - t0:.0f}s", flush=True)
         if mask_km is not None and verbose:
             print(f"  host filter: dropped {n_masked:,} of {n_raw:,} "
                   "reads")
@@ -482,6 +491,8 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
         pfs2 = [gzip.open(tmp / f"pp{p}.bin.gz", "wb",
                           compresslevel=1)
                 for p in range(PAIR_PARTS)]
+        n_emitted = 0
+        t_pass = time.monotonic()
         for p in range(n_partitions):
             fp = tmp / f"kp{p}.bin"
             a = np.fromfile(fp, dtype=_PAIR_DT) if fp.exists() \
@@ -525,12 +536,22 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                 pb = rs[base + b_i].astype(np.uint64)
                 pair = (np.minimum(pa, pb) << 32) | np.maximum(pa, pb)
                 _emit_to_parts(pair, pfs2)
+            n_emitted += tot
             del rs
+            if verbose and p % 16 == 0:
+                print(f"  cluster p2: partition {p}/{n_partitions}, "
+                      f"{n_emitted:,} pairs emitted "
+                      f"({time.monotonic() - t_pass:.0f}s)",
+                      flush=True)
         for f in pfs2:
             f.close()
+        if verbose:
+            print(f"  cluster p2 emit done: {n_emitted:,} pairs in "
+                  f"{time.monotonic() - t_pass:.0f}s", flush=True)
 
         # exact edge counts, one pair partition resident at a time
         ep_l, ec_l = [], []
+        t_pass = time.monotonic()
         for p in range(PAIR_PARTS):
             fp = tmp / f"pp{p}.bin.gz"
             buf = gzip.open(fp, "rb").read() if fp.exists() else b""
@@ -551,7 +572,13 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
             ec = np.empty(0, np.int64)
         del ep_l, ec_l
 
+        if verbose:
+            print(f"  cluster p2: {len(ep):,} qualified edges "
+                  f"(>= {min_shared} shared k-mers); union-find "
+                  f"({time.monotonic() - t_pass:.0f}s)...", flush=True)
+
         # ---- union-find over ALL reads (identical to cluster_reads)
+        t_pass = time.monotonic()
         parent = array("i", range(n))
         size = array("i", [1] * n)
 
@@ -585,11 +612,15 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                     rid2cid[i] = cid_of[r]
         del ep, ec
         stats["n_clusters"] = len(cid_of)
+        if verbose:
+            print(f"  cluster uf done: {len(cid_of):,} clusters in "
+                  f"{time.monotonic() - t_pass:.0f}s", flush=True)
 
         # ---- pass 3: re-stream reads; singletons yield, members bucket
         bfs = [open(tmp / f"cb{b}.tsv", "w")
                for b in range(STREAM_BUCKETS)]
         rid = 0
+        t_pass = time.monotonic()
         for ids, seqs in _read_blocks(inputs, reads2, read_block):
             if mask_km is not None:
                 ids, seqs, _d = _host_masked(
@@ -602,9 +633,19 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                     yield ([name], [s], len(s))
                 else:
                     bfs[c % STREAM_BUCKETS].write(f"{c}\t{name}\t{s}\n")
+            if verbose and rid % 4_000_000 == 0:
+                print(f"  cluster p3: {rid:,} reads re-streamed "
+                      f"({time.monotonic() - t_pass:.0f}s)",
+                      flush=True)
         for f in bfs:
             f.close()
+        if verbose:
+            print(f"  cluster p3 stream done "
+                  f"({time.monotonic() - t_pass:.0f}s); assembling "
+                  "buckets...", flush=True)
 
+        t_pass = time.monotonic()
+        n_asm = 0
         for b in range(STREAM_BUCKETS):
             bp_ = tmp / f"cb{b}.tsv"
             if not bp_.exists() or not bp_.stat().st_size:
@@ -623,6 +664,12 @@ def cluster_reads_streamed(inputs, reads2=None, workdir=None,
                 else:
                     useqs = list(sqs)
                 yield (nms, useqs, sum(len(s) for s in sqs))
+                n_asm += 1
+            if verbose and (b + 1) % 16 == 0:
+                print(f"  cluster p3: bucket {b + 1}/{STREAM_BUCKETS}, "
+                      f"{n_asm:,} clusters assembled "
+                      f"({time.monotonic() - t_pass:.0f}s)",
+                      flush=True)
     finally:
         if cleanup:
             shutil.rmtree(tmp, ignore_errors=True)
