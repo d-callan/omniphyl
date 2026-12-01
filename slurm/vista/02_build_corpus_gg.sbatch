@@ -42,9 +42,17 @@ for i in $(seq 0 $((N_SHARDS - 1))); do
 
 # 3. Clade-aware contaminant screen (UniVec + phiX174 + GRCh38 for
 #    non-chordate rows; screen_manifest.json records every rejection).
+#    References were prefetched in 01 -- _fetch() skips existing files,
+#    so seeding _screen_cache keeps this step fully offline.
+mkdir -p screened/_screen_cache
+ln -sf "$TOL/cache/screen/phiX174_genomic.fna.gz" \
+       screened/_screen_cache/phiX174_genomic.fna.gz
+ln -sf "$TOL/cache/screen/UniVec_Core.fna" \
+       screened/_screen_cache/UniVec_Core.fna
 $PY "$OMNIPHYL/scripts/screen_contaminants.py" \
   --fragments fragments.fna --labels labels.tsv \
-  --outdir screened
+  --outdir screened \
+  --human-fasta "$TOL/cache/raw_genomes/GCF_000/GCF_000001405.40.fna.gz"
 
 # 4. HARD QC GATE: any broken invariant exits nonzero and the
 #    afterok chain dies before a single GPU second is spent.

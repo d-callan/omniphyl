@@ -51,7 +51,19 @@ $PY scripts/fetch_refseq_corpus.py \
   --offline-cache "$TOL/cache" \
   --outdir "$TOL/refiner_v1" --require-gff
 
-# 3. Pfam-A HMM library, decompressed: 02's offline shards read it via
+# 3. Contaminant-screen references (screen_contaminants fetches these
+#    on first use; 02's gg nodes have no network). GRCh38 needs no
+#    separate fetch: GCF_000001405.40 is already a panel accession
+#    under raw_genomes.
+mkdir -p "$TOL/cache/screen"
+curl -fsSL --retry 5 --retry-delay 10 \
+  "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/819/615/GCF_000819615.1_ViralProj14015/GCF_000819615.1_ViralProj14015_genomic.fna.gz" \
+  -o "$TOL/cache/screen/phiX174_genomic.fna.gz"
+curl -fsSL --retry 5 --retry-delay 10 \
+  "https://ftp.ncbi.nlm.nih.gov/pub/UniVec/UniVec_Core" \
+  -o "$TOL/cache/screen/UniVec_Core.fna"
+
+# 4. Pfam-A HMM library, decompressed: 02's offline shards read it via
 #    --pfam-hmm-path (explicit path skips both the download attempt and
 #    the post-scan cleanup unlink in annotate_fragments_pfam).
 HMM="$TOL/cache/Pfam-A.hmm"
