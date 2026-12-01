@@ -1388,17 +1388,27 @@ def attach_ictv_lineage(rows: list[dict],
     wording ('Escherichia virus T4' vs 'Escherichia phage T4'), so the
     fallback index keys on the distinctive LAST token (strain/serotype
     tag like 't4'/'lambda') and requires at least one shared token.
+
+    Bare-number last tokens are NOT distinctive: ICTV numbered species
+    ('Alphapapillomavirus 3') are hundreds-deep per key and the
+    shared-token check passes on the number itself, so the first
+    candidate wins by accident -- 1,125 distinct NCBI species once
+    collapsed into 'Fasceasvirus 1' (Inoviridae!) under this bug.
+    Restricting the index to tokens containing a letter keeps real
+    strain tags and species epithets while excluding numbered species.
     """
     by_last: dict[str, list] = defaultdict(list)
     for k, v in ictv_map.items():
         toks = k.split()
-        by_last[toks[-1]].append((set(toks), v))
+        if any(c.isalpha() for c in toks[-1]):
+            by_last[toks[-1]].append((set(toks), v))
     n = 0
     for r in rows:
         name = (r.get("organism_name") or "").lower()
         toks = name.split()
         lin = ictv_map.get(name)
-        if lin is None and toks:
+        if (lin is None and toks
+                and any(c.isalpha() for c in toks[-1])):
             for kt, v in by_last.get(toks[-1], []):
                 if kt & set(toks):
                     lin = v
