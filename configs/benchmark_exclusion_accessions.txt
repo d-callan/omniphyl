@@ -28,6 +28,7 @@ GCF_001433935.1   # Oryza sativa Japonica IRGSP-1.0
 GCF_000005575.2   # Anopheles gambiae PEST AgamP4
 GCF_016699485.2   # Gallus gallus bGalGal1.mat.broiler.GRCg7b
 GCA_000002445.2   # Trypanosoma brucei TREU927
+GCF_000002445.2   # T. brucei TREU927 RefSeq twin (clade_bench.py)
 GCF_000004695.1   # Dictyostelium discoideum AX4
 # Plasmodium vivax P01 -- VEuPathDB-only, no NCBI assembly accession;
 # its GCA/GCF equivalent is pinned in configs/refiner_tol_panel.json
@@ -41,7 +42,9 @@ GCF_000004695.1   # Dictyostelium discoideum AX4
 # TODO: T7, Mpox, Vaccinia accessions
 
 # --- clade_bench.py benchmark panel ---
-# TODO: extract the accession list from scripts/clade_bench.py and pin
+# covered: bsubtilis GCF_000009045.1, scerevisiae GCF_000146045.2,
+# tbrucei GCF_000002445.2, ddiscoideum GCF_000004695.1,
+# mjannaschii GCF_000091665.1 (all listed above).
 
 # --- CAMI II marine / plant-rhizosphere / mouse-gut test assemblies ---
 # TODO: pin once the CAMI reference accession lists are frozen
