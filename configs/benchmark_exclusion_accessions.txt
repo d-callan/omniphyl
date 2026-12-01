@@ -12,6 +12,11 @@
 # TODO: verify each accession against current RefSeq/GenBank summaries
 # at select-only time; audit_corpus.py hard-fails on any excluded
 # accession that still lands in the corpus.
+#
+# Authoritative resolved list: fetch_refiner_panel.py --emit-exclusions
+# writes the heldout accessions resolved from
+# configs/refiner_tol_panel.json at plan time -- concatenate it with
+# this file's clade_bench/CAMI entries for --exclude-accessions.
 
 # --- Refiner held-out panel (plan sec 3.2) ---
 GCF_000009045.1   # Bacillus subtilis 168
