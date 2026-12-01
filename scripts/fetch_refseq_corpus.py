@@ -452,6 +452,55 @@ def fetch_fasta_and_gff(row: dict, dest_dir: Path,
     return fna, gff
 
 
+def prefetch_plan(rows: list[dict], root: Path, workers: int,
+                  require_gff: bool) -> int:
+    """Download each plan row's _genomic.fna.gz/.gff.gz into
+    root/raw_genomes/{acc[:7]}/ -- the layout --offline-cache reads.
+
+    NCBI/EBI throttle >8-12 concurrent streams per IP, so the plan
+    keeps --dl-workers small (default 10) and relies on download()'s
+    retry/backoff + atomic .part rename; reruns skip existing files.
+    Returns the number of accessions whose fna (or required gff)
+    failed -- nonzero means the shard stage must not start.
+    """
+    def one(row):
+        acc = row["assembly_accession"]
+        ftp_dir = row["ftp_path"].replace("ftp://", "https://").rstrip("/")
+        if not ftp_dir:
+            return acc, "no_ftp_path"
+        name = ftp_dir.rsplit("/", 1)[-1]
+        d = root / "raw_genomes" / acc[:7]
+        d.mkdir(parents=True, exist_ok=True)
+        fna, gff = d / f"{acc}.fna.gz", d / f"{acc}.gff.gz"
+        if not fna.exists():
+            try:
+                download(f"{ftp_dir}/{name}_genomic.fna.gz", fna)
+            except Exception as e:
+                return acc, f"fna_fail:{e}"
+        if not gff.exists():
+            try:
+                download(f"{ftp_dir}/{name}_genomic.gff.gz", gff)
+            except Exception as e:
+                return acc, ("gff_fail:" if require_gff
+                             else "gff_missing:") + str(e)
+        return acc, "ok"
+
+    n_fail = n_soft = 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for n, (acc, status) in enumerate(ex.map(one, rows), 1):
+            if status == "ok":
+                continue
+            if status.startswith(("fna_fail", "no_ftp", "gff_fail")):
+                n_fail += 1
+            else:
+                n_soft += 1
+            print(f"  prefetch {acc}: {status}", file=sys.stderr)
+            if n % 500 == 0:
+                print(f"  prefetch progress: {n}/{len(rows)} "
+                      f"({n_fail} fail, {n_soft} soft)")
+    return n_fail
+
+
 def load_gff_cds(gff_path: Path) -> dict[str, list[tuple[int, int]]]:
     """seqid -> sorted list of (start, end) 0-based half-open CDS intervals."""
     cds: dict[str, list] = defaultdict(list)
@@ -1908,6 +1957,15 @@ def main():
                     help="keep only assemblies where "
                          "crc32(accession) %% N == I (0-based) for "
                          "--from-plan shard slices across nodes")
+    ap.add_argument("--prefetch", action="store_true",
+                    help="with --from-plan: download each row's genomic "
+                         "fna+gff into {--offline-cache|outdir/_ncbi_cache}"
+                         "/raw_genomes/{acc[:7]}/ and exit (plan 4.2; "
+                         "this mode keeps network access while "
+                         "--offline-cache alone stays read-only)")
+    ap.add_argument("--dl-workers", type=int, default=10,
+                    help="prefetch download concurrency (NCBI/EBI throttle "
+                         ">8-12 streams per IP)")
     ap.add_argument("--offline-cache", type=Path, default=None,
                     help="use DIR as cache and forbid all network "
                          "fetches: genomes resolve from "
@@ -1940,7 +1998,10 @@ def main():
     args = ap.parse_args()
     if args.offline_cache:
         global OFFLINE, OFFLINE_CACHE
-        OFFLINE, OFFLINE_CACHE = True, args.offline_cache
+        OFFLINE_CACHE = args.offline_cache
+        # --prefetch WRITES the offline cache (downloads stay legal);
+        # slicing with --offline-cache alone reads it (downloads raise).
+        OFFLINE = not args.prefetch
 
     rng = random.Random(args.seed)
     args.outdir.mkdir(parents=True, exist_ok=True)
@@ -2195,6 +2256,17 @@ def main():
         print(f"wrote selection plan ({len(selected)} assemblies) "
               f"-> {plan_path}")
     if args.select_only:
+        return
+    if args.prefetch:
+        if not args.from_plan:
+            sys.exit("--prefetch requires --from-plan")
+        n_fail = prefetch_plan(selected,
+                               OFFLINE_CACHE or (args.outdir / "_ncbi_cache"),
+                               args.dl_workers, args.require_gff)
+        print(f"prefetch: {len(selected) - n_fail}/{len(selected)} "
+              f"accessions ok")
+        if n_fail:
+            sys.exit(f"prefetch: {n_fail} accessions failed")
         return
     if args.shard:
         i_s, n_s = args.shard.split("/", 1)

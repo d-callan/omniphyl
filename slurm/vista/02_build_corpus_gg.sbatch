@@ -1,0 +1,62 @@
+#!/bin/bash
+#SBATCH -J tol_corpus_build
+#SBATCH -p gg
+#SBATCH -N 3 -n 24
+#SBATCH -t 06:00:00
+#SBATCH -o corpus_build.%j.out
+# 02_build_corpus_gg.sbatch -- ToL corpus slice/Pfam/screen/pack on
+# 3 Grace-Grace nodes = 432 ARM64 cores (plan sec 4.3). Fully offline:
+# every file resolves from $TOL/cache/raw_genomes prefetched in 01.
+set -euo pipefail
+
+OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
+ENV=${ENV:-$WORK/envs/omniphyl-arm64}
+TOL=${TOL:-$SCRATCH/omniphyl-tol}
+ART=${ART:-$WORK/omniphyl-tol/artifacts}
+PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
+N_SHARDS=${N_SHARDS:-24}
+
+cd "$OMNIPHYL"
+mkdir -p "$TOL/corpus_v1/shards"
+export PY TOL ART OMNIPHYL N_SHARDS
+
+# 1. Sharded slicing + per-shard Pfam annotation: 8 tasks/node x
+#    --workers 18 = 144 threads on 144 Grace cores per node.
+srun --ntasks-per-node=8 bash -c '
+  i=$SLURM_PROCID
+  $PY $OMNIPHYL/scripts/fetch_refseq_corpus.py \
+    --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
+    --offline-cache $TOL/cache \
+    --outdir $TOL/corpus_v1/shards/shard_$i \
+    --workers 18 --pfam-hmms
+'
+
+# 2. Deterministic shard merge (shard index order = plan order).
+cd "$TOL/corpus_v1"
+cat $(for i in $(seq 0 $((N_SHARDS - 1))); do
+     echo shards/shard_$i/fragments.fna; done) > fragments.fna
+head -1 shards/shard_0/labels.tsv > labels.tsv
+for i in $(seq 0 $((N_SHARDS - 1))); do
+  tail -n +2 shards/shard_$i/labels.tsv; done >> labels.tsv
+
+# 3. Clade-aware contaminant screen (UniVec + phiX174 + GRCh38 for
+#    non-chordate rows; screen_manifest.json records every rejection).
+$PY "$OMNIPHYL/scripts/screen_contaminants.py" \
+  --fragments fragments.fna --labels labels.tsv \
+  --outdir screened
+
+# 4. HARD QC GATE: any broken invariant exits nonzero and the
+#    afterok chain dies before a single GPU second is spent.
+$PY "$OMNIPHYL/scripts/audit_corpus.py" \
+  --labels screened/labels_screened.tsv \
+  --plan "$ART/tol_v1_selection.tsv" \
+  --exclude-accessions "$OMNIPHYL/configs/benchmark_exclusion_accessions.txt" \
+  --report "$ART/corpus_qc_report.json"
+
+# 5. Pack to the mmap binary store (~9 GB) + archive artifacts.
+$PY "$OMNIPHYL/scripts/pack_corpus.py" \
+  --fragments screened/fragments_screened.fna \
+  --labels screened/labels_screened.tsv \
+  --out "$TOL/corpus_v1/corpus.packed"
+cp screened/screen_manifest.json manifest.json "$ART/" 2>/dev/null || true
+echo "corpus_v1 packed -> $TOL/corpus_v1/corpus.packed"
