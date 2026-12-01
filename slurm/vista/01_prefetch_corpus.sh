@@ -51,4 +51,17 @@ $PY scripts/fetch_refseq_corpus.py \
   --offline-cache "$TOL/cache" \
   --outdir "$TOL/refiner_v1" --require-gff
 
+# 3. Pfam-A HMM library, decompressed: 02's offline shards read it via
+#    --pfam-hmm-path (explicit path skips both the download attempt and
+#    the post-scan cleanup unlink in annotate_fragments_pfam).
+HMM="$TOL/cache/Pfam-A.hmm"
+if [[ ! -s $HMM ]]; then
+  curl -fsSL --retry 5 --retry-delay 10 \
+    https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.hmm.gz \
+    -o "$TOL/cache/Pfam-A.hmm.gz"
+  zcat "$TOL/cache/Pfam-A.hmm.gz" > "$HMM.part"
+  mv "$HMM.part" "$HMM"
+  rm "$TOL/cache/Pfam-A.hmm.gz"
+fi
+
 echo "prefetch complete -> $TOL/cache/raw_genomes ; plans in $ART"

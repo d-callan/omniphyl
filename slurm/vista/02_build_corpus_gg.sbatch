@@ -28,7 +28,8 @@ srun --ntasks-per-node=8 bash -c '
     --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
     --offline-cache $TOL/cache \
     --outdir $TOL/corpus_v1/shards/shard_$i \
-    --workers 18 --pfam-hmms
+    --workers 18 --pfam-hmms \
+    --pfam-hmm-path $TOL/cache/Pfam-A.hmm
 '
 
 # 2. Deterministic shard merge (shard index order = plan order).
