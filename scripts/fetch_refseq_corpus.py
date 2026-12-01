@@ -75,10 +75,15 @@ NCBI_BASE = {
     "genbank": "https://ftp.ncbi.nlm.nih.gov/genomes/genbank",
 }
 TAXDUMP_URL = "https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/new_taxdump/new_taxdump.tar.gz"
-GTDB_BASE = "https://data.gtdb.ecogenomic.org/releases/latest"
+# GTDB release pin: the base dir AND every filename carry the release
+# tag (releases/latest floated to r232 and the un-pinned names broke).
+# Bump GTDB_RELEASE together with the dir version below when updating.
+GTDB_RELEASE = "r226"
+GTDB_BASE = ("https://data.gtdb.ecogenomic.org/releases/"
+             f"release{GTDB_RELEASE[1:]}/{GTDB_RELEASE[1:]}.0")
 GTDB_FILES = {
-    "archaea": "ar53_taxonomy.tsv.gz",
-    "bacteria": "bac120_taxonomy.tsv.gz",
+    "archaea": f"ar53_taxonomy_{GTDB_RELEASE}.tsv.gz",
+    "bacteria": f"bac120_taxonomy_{GTDB_RELEASE}.tsv.gz",
 }
 PFAM_HMM_URL = "https://ftp.ebi.ac.uk/pub/databases/Pfam/current_release/Pfam-A.hmm.gz"
 UCSC_API = "https://api.genome.ucsc.edu"
@@ -1226,10 +1231,9 @@ def attach_gtdb_lineage(rows: list[dict],
     return n
 
 
-GTDB_RELEASE = "r226"
 GTDB_META_FILES = {
-    "archaea": f"ar53_metadata_{GTDB_RELEASE}.tar.gz",
-    "bacteria": f"bac120_metadata_{GTDB_RELEASE}.tar.gz",
+    "archaea": f"ar53_metadata_{GTDB_RELEASE}.tsv.gz",
+    "bacteria": f"bac120_metadata_{GTDB_RELEASE}.tsv.gz",
 }
 # GenBank rows lack excluded_from_refseq entirely, so _excl_ok alone
 # passes chimeric/low-quality MAGs straight into the corpus. The GTDB
@@ -1241,7 +1245,7 @@ GTDB_MAX_CONTAMINATION = 10.0
 def load_gtdb_metadata(cache: Path,
                        groups: set[str] | None = None) -> dict[str, tuple]:
     """accession -> (checkm_completeness, checkm_contamination) from the
-    release-pinned GTDB metadata tarballs."""
+    release-pinned GTDB metadata TSVs."""
     want = [g for g in ("archaea", "bacteria")
             if groups is None or g in groups]
     out: dict[str, tuple] = {}
@@ -1251,24 +1255,19 @@ def load_gtdb_metadata(cache: Path,
         if not p.exists():
             print(f"downloading GTDB metadata {fname} ...")
             download(f"{GTDB_BASE}/{fname}", p)
-        with tarfile.open(p, "r:gz") as tf:
-            member = next(m for m in tf if m.name.endswith(".tsv"))
-            with tf.extractfile(member) as f:
-                rows = csv.DictReader(
-                    io.TextIOWrapper(f, encoding="utf-8",
-                                     errors="replace"),
-                    delimiter="\t")
-                for row in rows:
-                    acc = row.get("accession", "")
-                    if acc.startswith(("RS_", "GB_")):
-                        acc = acc[3:]
-                    try:
-                        qc = (float(row["checkm_completeness"]),
-                              float(row["checkm_contamination"]))
-                    except (TypeError, ValueError):
-                        continue
-                    out[acc] = qc
-                    out[acc.split(".")[0]] = qc
+        with gzip.open(p, "rt", encoding="utf-8",
+                       errors="replace") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                acc = row.get("accession", "")
+                if acc.startswith(("RS_", "GB_")):
+                    acc = acc[3:]
+                try:
+                    qc = (float(row["checkm_completeness"]),
+                          float(row["checkm_contamination"]))
+                except (TypeError, ValueError):
+                    continue
+                out[acc] = qc
+                out[acc.split(".")[0]] = qc
     return out
 
 
@@ -2453,8 +2452,8 @@ def main():
         "sources": {
             "summaries": f"{NCBI_BASE}/<group>/assembly_summary.txt",
             "taxonomy": TAXDUMP_URL + " (rankedlineage.dmp)",
-            "gtdb": (f"{GTDB_BASE}/{{bac120,ar53}}_taxonomy.tsv.gz"
-                     if args.gtdb else None),
+            "gtdb": (f"{GTDB_BASE}/{{bac120,ar53}}_taxonomy_{GTDB_RELEASE}"
+                     ".tsv.gz" if args.gtdb else None),
             "pfam": (PFAM_HMM_URL if args.pfam_hmms else None),
         },
     }
