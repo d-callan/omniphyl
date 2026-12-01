@@ -1,7 +1,7 @@
 #!/bin/bash
 # 01_prefetch_corpus.sh -- ToL Stage-1 selection + network prefetch
 # (plan sec 4.2). NCBI/EBI throttle >8-12 concurrent streams per IP, so
-# downloads run bounded (--dl-workers 10) on a single node; slicing is
+# downloads run bounded (--dl-workers $DLW) on a single node; slicing is
 # deferred to 02 which runs 100% offline on gg compute nodes.
 #
 # Submit: sbatch -p gg -N 1 -n 1 -t 24:00:00 -A $TACC_PROJECT \
@@ -15,6 +15,9 @@ TOL=${TOL:-$SCRATCH/omniphyl-tol}
 ART=${ART:-$WORK/omniphyl-tol/artifacts}
 PY="$ENV/bin/python"
 [[ -x $PY ]] || PY=python3
+# Download concurrency; NCBI 503s under sustained >8-12 streams/IP.
+# Lower at resubmit if the prefetch fail count climbs (DLW=6 sbatch ...).
+DLW=${DLW:-10}
 
 cd "$OMNIPHYL"
 
@@ -42,7 +45,7 @@ fi
 #    prefix-sharded raw_genomes layout; resumable via .part skip.
 $PY scripts/fetch_refseq_corpus.py \
   --from-plan "$ART/tol_v1_selection.tsv" \
-  --prefetch --dl-workers 10 \
+  --prefetch --dl-workers $DLW \
   --offline-cache "$TOL/cache" \
   --outdir "$TOL/corpus_v1" --require-gff
 
@@ -50,7 +53,7 @@ $PY scripts/fetch_refseq_corpus.py \
 # ftp_path column feeds the same raw_genomes prefetch.
 $PY scripts/fetch_refseq_corpus.py \
   --from-plan "$ART/refiner_v1_selection.tsv" \
-  --prefetch --dl-workers 10 \
+  --prefetch --dl-workers $DLW \
   --offline-cache "$TOL/cache" \
   --outdir "$TOL/refiner_v1" --require-gff
 
