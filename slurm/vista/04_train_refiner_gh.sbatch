@@ -30,7 +30,7 @@ srun --ntasks-per-node=1 bash -c '
     --plan '"$PANEL_PLAN"' --shard "$r"/'"$SLURM_NNODES"' \
     --ckpt '"$S1CKPT"' --offline-cache '"$TOL"'/cache \
     --out '"$CACHE_DIR"'
-' || echo "WARN: cache_stage1_panel.py not yet implemented (TODO)"
+'
 
 # 3B. Refiner v2 DDP: --balance-genomes, chr-level val inside train
 #     taxa only (--val-seqids); the 16 external eval units stay
@@ -57,6 +57,6 @@ ibrun -np "$SLURM_NNODES" bash -c '
   --stage1 "$S1CKPT" \
   --refiner "$TOL/runs/refiner_tol_v1/best.pt" \
   --out "$ART/omniphyl_tol_v1_bundled.pt" \
-  || echo "WARN: bundle_tol_ckpt.py not yet implemented (TODO)"
+  --metadata-json "$ART/omniphyl_tol_v1_bundled.metadata.json"
 cp "$TOL/runs/refiner_tol_v1"/{best.pt,last.pt} "$ART/" 2>/dev/null || true
 echo "refiner done -> $ART"
