@@ -128,7 +128,11 @@ def download(url: str, dest: Path, retries: int = 3, timeout: int = 300,
         part = dest.parent / (dest.name + ".part")
         try:
             deadline = time.time() + max_secs
-            with urllib.request.urlopen(url, timeout=timeout) as r, \
+            # some CDNs 403 the default Python-urllib UA outright (WAF
+            # bot rules; observed on ictv.global) -- send a descriptive UA
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "omniphyl-fetch/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r, \
                     open(part, "wb") as f:
                 while True:
                     chunk = r.read(1 << 20)
