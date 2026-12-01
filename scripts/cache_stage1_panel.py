@@ -116,9 +116,15 @@ def main() -> int:
     n_fail = 0
     for row in rows:
         acc = row["assembly_accession"]
-        pk = args.out / f"{acc}.res.pkl"
+        # an accession may appear as BOTH a train row (exclude_seqids)
+        # and a heldout row (include_seqids) -- e.g. GRCh38 anchors
+        # Stage-1/Refiner training while chr21/chr22/chrM are eval.
+        # Heldout rows get a distinct stem so the two filtered views
+        # never clobber each other's fasta/res.pkl.
+        stem = acc if row["role"] == "train" else f"{acc}_heldout"
+        pk = args.out / f"{stem}.res.pkl"
         if pk.exists():
-            print(f"{acc}: cached", flush=True)
+            print(f"{stem}: cached", flush=True)
             continue
         raw = (args.offline_cache / "raw_genomes" / acc[:7]
                / f"{acc}.fna.gz")
@@ -126,7 +132,7 @@ def main() -> int:
             print(f"{acc}: MISSING prefetch {raw}", file=sys.stderr)
             n_fail += 1
             continue
-        fa = fasta_dir / f"{acc}.fna"
+        fa = fasta_dir / f"{stem}.fna"
         try:
             max_bp = int(row.get("max_bp") or 0)
             n, bp = write_filtered_fasta(row, raw, fa, max_bp)
@@ -134,14 +140,14 @@ def main() -> int:
             print(f"{acc}: fasta filter failed: {e}", file=sys.stderr)
             n_fail += 1
             continue
-        print(f"{acc}: {n} contigs / {bp} bp; stage-1 tracks...",
+        print(f"{stem}: {n} contigs / {bp} bp; stage-1 tracks...",
               flush=True)
-        rc = annotate_one(fa, args.out / acc, args)
+        rc = annotate_one(fa, args.out / stem, args)
         if rc != 0 or not pk.exists():
-            print(f"{acc}: stage-1 FAILED rc={rc}", file=sys.stderr)
+            print(f"{stem}: stage-1 FAILED rc={rc}", file=sys.stderr)
             n_fail += 1
         else:
-            print(f"{acc}: -> {pk}", flush=True)
+            print(f"{stem}: -> {pk}", flush=True)
     print(f"cache_stage1_panel: shard {si}/{sn}, "
           f"{len(rows) - n_fail}/{len(rows)} cached")
     return 1 if n_fail else 0

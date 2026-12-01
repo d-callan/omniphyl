@@ -159,8 +159,15 @@ def main() -> int:
         name = f"{row['species']}|{acc}"
         raw = args.cache_dir / "raw_genomes" / acc[:7]
         gff = raw / f"{acc}.gff.gz"
-        res_pkl = (args.stage1_cache / f"{acc}.res.pkl"
-                   if args.stage1_cache else None)
+        res_pkl = None
+        if args.stage1_cache:
+            for stem in (f"{acc}_heldout", acc):
+                cand = args.stage1_cache / f"{stem}.res.pkl"
+                if cand.exists():
+                    res_pkl = cand
+                    break
+            if res_pkl is None:
+                res_pkl = args.stage1_cache / f"{acc}_heldout.res.pkl"
         if refiner_ckpt is None or not Path(refiner_ckpt).exists():
             gate(f"genes:{name}", "skipped", reason="no refiner ckpt")
             continue

@@ -38,13 +38,8 @@ $PY scripts/fetch_refseq_corpus.py \
   --offline-cache "$TOL/cache" \
   --outdir "$TOL/corpus_v1" --require-gff
 
-# heldout panel prefetch (separate root so train/heldout stay disjoint)
-$PY scripts/fetch_refiner_panel.py \
-  --panel configs/refiner_tol_panel.json \
-  --out-plan "$ART/refiner_v1_selection.tsv" \
-  --cache-dir "$TOL/cache" >/dev/null
-# panel rows are sliced by fetch_refseq_corpus --from-plan too: the
-# panel plan's ftp_path column feeds the same raw_genomes prefetch.
+# heldout panel prefetch -- the plan was already emitted above; its
+# ftp_path column feeds the same raw_genomes prefetch.
 $PY scripts/fetch_refseq_corpus.py \
   --from-plan "$ART/refiner_v1_selection.tsv" \
   --prefetch --dl-workers 10 \
