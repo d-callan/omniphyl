@@ -489,10 +489,13 @@ def prefetch_plan(rows: list[dict], root: Path, workers: int,
             except Exception as e:
                 return acc, f"fna_fail:{e}"
         if not gff.exists():
+            # genbank picks are gff-optional by design (annotation is
+            # sparse); mirror the corpus-build exemption at L~1717
+            req = require_gff and row.get("_seq_source") != "genbank"
             try:
                 download(f"{ftp_dir}/{name}_genomic.gff.gz", gff)
             except Exception as e:
-                return acc, ("gff_fail:" if require_gff
+                return acc, ("gff_fail:" if req
                              else "gff_missing:") + str(e)
         return acc, "ok"
 
