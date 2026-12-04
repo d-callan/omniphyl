@@ -1857,9 +1857,13 @@ def load_plan(path: Path) -> list[dict]:
     rows = []
     with open(path, encoding="utf-8", errors="replace") as pf:
         for r in csv.DictReader(pf, delimiter="\t"):
-            row = {"assembly_accession": r["accession"],
+            # refiner plans use assembly_accession/source instead of
+            # accession/seq_source; accept either
+            row = {"assembly_accession": (r.get("accession")
+                                          or r["assembly_accession"]),
                    "group": r["group"],
-                   "_seq_source": r.get("seq_source") or "refseq",
+                   "_seq_source": (r.get("seq_source")
+                                   or r.get("source") or "refseq"),
                    "_rank_key": r.get("rank_key") or None,
                    "species_taxid": r.get("species_taxid", ""),
                    "organism_name": r.get("organism_name", ""),
