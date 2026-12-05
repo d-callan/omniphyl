@@ -16,6 +16,7 @@ Deps: torch, numpy. Usage:
 """
 import argparse
 import csv
+import gc
 import json
 import math
 import os
@@ -189,18 +190,35 @@ class FragmentDataset(Dataset):
         self.eval_crop = eval_crop         # E2: deterministic read crop
         self.eval_paired = eval_paired     # E2: paired-end mate length
         self.aa_frame = aa_frame   # E4: emit per-frame aa summary vec
-        self.annot = annot         # frag_id -> annot label tuple or None
-        self._annot_default = (
-            (-1.0,) * (ANNOT_BASE + annot["_k"]
-                       + (1 if annot["_k"] else 0))
-            if annot is not None else ())
         self.dna_stats = dna_stats     # ToL: window repeat/CpG scalars
         self.aa_extra_v2 = aa_extra_v2  # ToL: 30-d aa_extra features
-        self.replicon = replicon       # frag_id -> replicon class id or -1
-        self.labels = labels  # frag_id -> {target: int}
-        self.cont = cont or {}  # frag_id -> (coding_frac, boundary_offset)
         self.ids = list(labels.keys())
         self.targets = targets if targets is not None else RANKS
+
+        # Positional label arrays. __getitem__ runs inside forked
+        # DataLoader workers: positional reads touch shared read-only
+        # pages, while per-fid dict lookups write refcounts and
+        # copy-on-write-duplicate the whole label store in every worker
+        # (~400 GB RSS measured at 5.7M rows x 8 workers on Vista GH).
+        n = len(self.ids)
+        annot_w = (ANNOT_BASE + annot["_k"] + (1 if annot["_k"] else 0)
+                   if annot is not None else 0)
+        self._lab = np.empty((n, len(self.targets)), dtype=np.int64)
+        self._cont = np.full((n, 2), -1.0, dtype=np.float32)
+        self._annot = (np.full((n, annot_w), -1.0, dtype=np.float32)
+                       if annot is not None else None)
+        self._rep = (np.full(n, -1.0, dtype=np.float32)
+                    if replicon is not None else None)
+        for i, (fid, m) in enumerate(labels.items()):
+            for j, t in enumerate(self.targets):
+                self._lab[i, j] = m.get(t, 0)
+            if cont and fid in cont:
+                self._cont[i] = cont[fid]
+            if self._annot is not None and fid in annot:
+                self._annot[i] = annot[fid]
+            if self._rep is not None and fid in replicon:
+                self._rep[i] = replicon[fid]
+        del labels, cont, annot, replicon
         self._packed_mm = self._packed_off = None
         self._packed_row: dict[str, int] = {}
         if packed is not None:
@@ -234,6 +252,17 @@ class FragmentDataset(Dataset):
         self._seq_pos: dict[str, tuple[int, int]] = {}
         if cache_seqs and packed is None:
             self._load_seqs()
+
+        # Positional sequence index, same shared-page rationale as the
+        # label arrays. Column 0 is the packed row / FASTA byte offset /
+        # blob start; column 1 is the blob length.
+        src = (self._packed_row if self._packed_mm is not None
+               else self._seq_pos if self._seq_blob is not None
+               else self.offsets)
+        self._pos = np.asarray([src[f] for f in self.ids],
+                               dtype=np.int64)
+        if self._pos.ndim == 1:
+            self._pos = self._pos[:, None]
 
     def _build_index(self, idx_path: Path):
         offsets = {}
@@ -292,17 +321,18 @@ class FragmentDataset(Dataset):
         print(f"cached {len(pos)} sequences "
               f"({len(self._seq_blob) / 2**20:.0f} MiB)")
 
-    def _read_seq(self, fid: str) -> str:
+    def _seq_from_pos(self, pos) -> str:
+        """Read the record at a packed row, blob (start, len), or FASTA
+        byte offset, depending on the configured backend."""
         if self._packed_mm is not None:
-            i = self._packed_row[fid]
             return bytes(self._packed_mm[
-                self._packed_off[i]:self._packed_off[i + 1]]).decode("ascii")
+                self._packed_off[pos]:self._packed_off[pos + 1]]
+            ).decode("ascii")
         if self._seq_blob is not None:
-            st, ln = self._seq_pos[fid]
+            st, ln = pos
             return self._seq_blob[st:st + ln].decode("ascii")
-        off = self.offsets[fid]
         with open(self.fasta, "rb") as f:
-            f.seek(off)
+            f.seek(int(pos))
             f.readline()  # header
             chunks = []
             for line in f:
@@ -311,12 +341,26 @@ class FragmentDataset(Dataset):
                 chunks.append(line.strip())
         return b"".join(chunks).decode("ascii")
 
+    def _read_seq_at(self, i: int) -> str:
+        """Positional read -- the DataLoader hot path."""
+        pos = self._pos[i]
+        return self._seq_from_pos(pos if pos.shape[-1] > 1 else pos[0])
+
+    def _read_seq(self, fid: str) -> str:
+        """fid-keyed read retained for eval/tests; not worker-hot."""
+        if self._packed_mm is not None:
+            pos = self._packed_row[fid]
+        elif self._seq_blob is not None:
+            pos = self._seq_pos[fid]
+        else:
+            pos = self.offsets[fid]
+        return self._seq_from_pos(pos)
+
     def __len__(self):
         return len(self.ids)
 
     def __getitem__(self, i):
-        fid = self.ids[i]
-        s = self._read_seq(fid)
+        s = self._read_seq_at(i)
         perm = np.random.permutation(4) if self.augment else None
         if perm is not None:
             # Permute at the SEQUENCE level so every encoder — FCGR
@@ -330,7 +374,7 @@ class FragmentDataset(Dataset):
             perm = None
         if self.jitter:
             s = jitter_seq(s, self.jitter,
-                           zlib.crc32(fid.encode("ascii")))
+                           zlib.crc32(self.ids[i].encode("ascii")))
         cropped = False
         if self.var_len_prob and np.random.random() < self.var_len_prob:
             n0 = len(s)
@@ -344,9 +388,8 @@ class FragmentDataset(Dataset):
                                    perm=perm, pos=self.pos)
                if self.ms_luts is not None
                else fcgr_encode(s, self.k, self.lut, perm, self.pos))
-        lab = np.array([self.labels[fid].get(t, 0) for t in self.targets],
-                       dtype=np.int64)
-        c = self.cont.get(fid, (-1.0, -1.0))  # -1 = unlabeled/missing
+        lab = self._lab[i]
+        c = tuple(self._cont[i])  # -1 = unlabeled/missing
         x = torch.from_numpy(img)
         if self.aux:
             x = {"x": x}
@@ -363,8 +406,8 @@ class FragmentDataset(Dataset):
             if not isinstance(x, dict):
                 x = {"x": x}
             x["dna_stats"] = torch.from_numpy(dna_stats_encode(s))
-        if self.annot is not None:
-            c = c + self.annot.get(fid, self._annot_default)
+        if self._annot is not None:
+            c = c + tuple(self._annot[i])
         if cropped:
             # The crop shifts reading frame by (offset % 3), moves or
             # drops structural transitions, and the coding fraction was
@@ -373,10 +416,10 @@ class FragmentDataset(Dataset):
             # domains) is wrong for the cropped read. Mask them all to
             # the -1 unlabeled sentinel the losses already respect.
             c = (-1.0,) * len(c)
-        if self.replicon is not None:
+        if self._rep is not None:
             # replicon is a contig-level property, NOT window-derived:
             # appended AFTER the crop-mask so it survives cropping.
-            c = c + (self.replicon.get(fid, -1.0),)
+            c = c + (self._rep[i],)
         return (x, torch.from_numpy(lab),
                 torch.tensor(c, dtype=torch.float32))
 
@@ -955,6 +998,13 @@ def main():
     val_sampler = (DistributedSampler(
         val_ds, num_replicas=world, rank=rank, shuffle=False)
         if ddp else None)
+    # Free the per-row dict stores before worker fork: the datasets
+    # index positional arrays now, and the dicts would otherwise sit
+    # resident in every inherited worker address space.
+    del (meta, train_meta, val_meta, cont_train, cont_val,
+         annot_train, annot_val, rep_train, rep_val)
+    gc.collect()
+
     train_ld = DataLoader(train_ds, args.batch_size,
                           shuffle=train_sampler is None,
                           sampler=train_sampler,
