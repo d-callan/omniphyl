@@ -35,10 +35,15 @@ EUK_GROUPS = {"protozoa", "fungi", "plant", "invertebrate",
 ORGANELLE_REPLICONS = {"mitochondrion", "plastid"}
 
 # mirrors fetch_refseq_corpus.PLACEHOLDER_RE (kept local so the gate
-# runs standalone against any labels.tsv)
+# runs standalone against any labels.tsv).  Genus and species get
+# different rules: "Candidatus X" IS the NCBI genus name for candidatus
+# taxa (hundreds of real genera) and stays, but "Candidatus X" and
+# "Candidatus X sp." as a SPECIES are unnamed-species placeholders.
 PLACEHOLDER_RE = re.compile(
     r"uncultured|unidentified|unclassified|metagenom|environmental"
-    r"|^\s*candidatus\s+\S+\s*$|candidatus \S+ sp\.", re.I)
+    r"|^\s*candidatus\s*$", re.I)
+SPECIES_CANDIDATUS_RE = re.compile(
+    r"^candidatus\s+\S+(\s+sp\.?)?$", re.I)
 
 
 def load_exclusions(path: Path | None) -> set[str]:
@@ -115,6 +120,9 @@ def main() -> int:
 
     for name in genus_vocab | species_vocab:
         if PLACEHOLDER_RE.search(name):
+            placeholder_hits.append(name)
+        elif (name in species_vocab
+              and SPECIES_CANDIDATUS_RE.search(name)):
             placeholder_hits.append(name)
 
     checks: list[dict] = []

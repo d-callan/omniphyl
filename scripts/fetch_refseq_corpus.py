@@ -1091,6 +1091,12 @@ def tax_domain_fallback(tax: dict, group: str) -> dict:
 # placeholder; 'Candidatus Foo' is a real named status and stays.
 PLACEHOLDER_RE = re.compile(
     r"^(uncultured|unidentified|metagenome|candidatus\s*$)", re.I)
+# Species rank is stricter: 'Candidatus Foo' / 'Candidatus Foo sp.'
+# carry only genus info (unnamed-species placeholders) and mask to '';
+# named 'Candidatus Foo bar' species stay.  Mirrors
+# audit_corpus.SPECIES_CANDIDATUS_RE.
+SPECIES_CANDIDATUS_RE = re.compile(
+    r"^candidatus\s+\S+(\s+sp\.?)?$", re.I)
 
 
 def merge_taxonomy(row: dict, tax_map: dict) -> tuple[dict, str]:
@@ -1112,7 +1118,10 @@ def merge_taxonomy(row: dict, tax_map: dict) -> tuple[dict, str]:
            "ncbi" if n_ncbi else
            "gtdb" if n_gtdb else "none")
     for rk in ("genus", "species"):
-        if PLACEHOLDER_RE.match(merged.get(rk) or ""):
+        v = merged.get(rk) or ""
+        if (PLACEHOLDER_RE.match(v)
+                or (rk == "species"
+                    and SPECIES_CANDIDATUS_RE.match(v))):
             merged[rk] = ""
     return merged, src
 
