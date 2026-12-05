@@ -24,19 +24,23 @@ export PY TOL ART OMNIPHYL N_SHARDS
 # 1. Sharded slicing + per-shard Pfam annotation: 8 tasks/node x
 #    --workers 18 = 144 threads on 144 Grace cores per node.
 srun --ntasks-per-node=8 bash -c '
-  i=$SLURM_PROCID
-  # resume guard: manifest.json is the LAST write of this task
-  # (fragments.fna and labels.tsv land before Pfam; labels.tsv is then
-  # rewritten with domain_ids) -- a shard killed mid-Pfam still has
-  # fragments.fna, so guarding on it would wrongly skip it.
-  [[ -s $TOL/corpus_v1/shards/shard_$i/manifest.json ]] && exit 0
-  $PY $OMNIPHYL/scripts/fetch_refseq_corpus.py \
-    --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
-    --offline-cache $TOL/cache \
-    --tol-profile $OMNIPHYL/configs/tol_v1_corpus.json \
-    --outdir $TOL/corpus_v1/shards/shard_$i \
-    --workers 18 --pfam-hmms \
-    --pfam-hmm-path $TOL/cache/Pfam-A.hmm
+  # task t covers shards t, t+NTASKS, ...: correct at any -N/-n, so a
+  # resubmit can drop to --nodes=1 and the guards still all get checked
+  # (each task then just runs its shard share sequentially).
+  for i in $(seq $SLURM_PROCID $SLURM_NTASKS $((N_SHARDS - 1))); do
+    # resume guard: manifest.json is the LAST write of this task
+    # (fragments.fna and labels.tsv land before Pfam; labels.tsv is
+    # then rewritten with domain_ids) -- a shard killed mid-Pfam still
+    # has fragments.fna, so guarding on it would wrongly skip it.
+    [[ -s $TOL/corpus_v1/shards/shard_$i/manifest.json ]] && continue
+    $PY $OMNIPHYL/scripts/fetch_refseq_corpus.py \
+      --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
+      --offline-cache $TOL/cache \
+      --tol-profile $OMNIPHYL/configs/tol_v1_corpus.json \
+      --outdir $TOL/corpus_v1/shards/shard_$i \
+      --workers 18 --pfam-hmms \
+      --pfam-hmm-path $TOL/cache/Pfam-A.hmm
+  done
 '
 
 # 2. Deterministic shard merge (shard index order = plan order).
