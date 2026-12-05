@@ -10,7 +10,8 @@ Two layers (no external dependencies — pure Python + stdlib):
   2. Known-contaminant screen: reject fragments with containment > MAX_CONT_HIT
      in any of: human GRCh38 (Alu/repeat source), phiX174 (sequencing spike-in),
      UniVec core (vector/adapter).  Sketches are built on first run and cached.
-     The human sketch is large (~1 GB of 21-mers for the full genome); use
+     The human sketch is subsampled 1/SKETCH_MOD (~1 GB of int 21-mers for
+     the full genome; full density would need hundreds of GB); use
      --human-fasta to point at a local GRCh38 FASTA, or omit to skip this layer.
      The human screen is clade-aware: chordate fragments (phylum Chordata,
      or the vertebrate_* RefSeq groups when the rank columns are empty)
@@ -40,6 +41,8 @@ import csv
 import gzip
 import hashlib
 import json
+import multiprocessing as mp
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -67,28 +70,72 @@ CONTAM_ACC_FRAC = 0.5
 # k-mer utilities
 # ---------------------------------------------------------------------------
 
-def canonical_kmer(s: str) -> str:
-    """Return lexicographically smaller of kmer and its reverse complement."""
-    rc = s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
-    return s if s <= rc else rc
+# Canonical k-mers are stored as 2-bit ints (A=0,C=1,G=2,T=3).  For
+# equal-length k-mers this ordering matches the string ordering, so
+# min(fwd, revcomp) selects the same canonical representative while
+# costing ~8 bytes per entry instead of ~70 for a Python str.
+#
+# A multi-Gb reference still cannot be sketched at full density: GRCh38
+# has O(10^9) unique canonical 21-mers -- hundreds of GB even packed.
+# The human sketch is therefore subsampled 1/SKETCH_MOD by a
+# deterministic hash predicate, and containment() applies the SAME
+# predicate to the query side: a fragment fully inside the reference
+# still scores ~1.0, since every sampled query k-mer is also a sampled
+# reference k-mer.  Small references (phiX174, UniVec) keep mod=1
+# (full density) -- sampling them would only cost sensitivity.
+SKETCH_MOD = 64
+# Knuth multiplicative constant -- deterministic across processes/runs
+# (builtin hash() is salt-randomized), so cached sketches stay valid.
+_HASH_MUL = 6364136223846793005
+_BASE2BIT = {"A": 0, "C": 1, "G": 2, "T": 3}
 
 
-def kmers(seq: str, k: int = KMER_K) -> set[str]:
-    """Return set of canonical k-mers from an ACGT-only (uppercased) sequence."""
-    seq = seq.upper()
-    out = set()
-    for i in range(len(seq) - k + 1):
-        w = seq[i:i + k]
-        if all(c in "ACGT" for c in w):
-            out.add(canonical_kmer(w))
+def _keep(w: int, mod: int) -> bool:
+    return mod == 1 or (w * _HASH_MUL) % mod == 0
+
+
+def kmers(seq: str, k: int = KMER_K, mod: int = 1) -> set[int]:
+    """Canonical k-mers of an uppercased sequence as 2-bit ints; when
+    mod > 1, keep only those passing the sampling predicate.
+
+    Rolling encoding: fwd packs the last k bases (earliest base most
+    significant); rc packs their complements with the newest base most
+    significant -- i.e. the revcomp of the trailing window.  The run
+    resets on any non-ACGT character.
+    """
+    mask = (1 << (2 * k)) - 1
+    hi = 2 * (k - 1)
+    fwd = rc = run = 0
+    out: set[int] = set()
+    for ch in seq:
+        b = _BASE2BIT.get(ch)
+        if b is None:
+            fwd = rc = run = 0
+            continue
+        run += 1
+        fwd = ((fwd << 2) | b) & mask
+        rc = (rc >> 2) | ((3 - b) << hi)
+        if run >= k:
+            w = fwd if fwd <= rc else rc
+            if _keep(w, mod):
+                out.add(w)
     return out
 
 
-def containment(query_kmers: set[str], ref_kmers: set[str]) -> float:
-    """Jaccard containment: |query ∩ ref| / |query|."""
-    if not query_kmers:
-        return 0.0
-    return len(query_kmers & ref_kmers) / len(query_kmers)
+def containment(query_kmers: set[int], ref_kmers: set[int],
+                mod: int = 1) -> float:
+    """Jaccard containment |q n ref| / |q|; the query side is filtered
+    by the same sampling predicate used to build a mod-subsampled
+    reference sketch, so the estimate is preserved for contained
+    queries.  mod=1 compares full sets."""
+    n = hits = 0
+    for w in query_kmers:
+        if not _keep(w, mod):
+            continue
+        n += 1
+        if w in ref_kmers:
+            hits += 1
+    return hits / n if n else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -128,39 +175,49 @@ def iter_fasta_index(path: Path) -> dict[str, int]:
     return offsets
 
 
+def _read_seq_at(fh, offset: int) -> str:
+    fh.seek(offset)
+    fh.readline()  # skip header
+    chunks = []
+    for line in fh:
+        if line.startswith(b">"):
+            break
+        chunks.append(line.strip())
+    return b"".join(chunks).decode("ascii").upper()
+
+
 def read_seq_at(path: Path, offset: int) -> str:
     with open(path, "rb") as f:
-        f.seek(offset)
-        f.readline()  # skip header
-        chunks = []
-        for line in f:
-            if line.startswith(b">"):
-                break
-            chunks.append(line.strip())
-    return b"".join(chunks).decode("ascii").upper()
+        return _read_seq_at(f, offset)
 
 
 # ---------------------------------------------------------------------------
 # Assembly sketch building
 # ---------------------------------------------------------------------------
 
-def sketch_fasta(fasta_path: Path) -> set[str]:
-    """Build a k-mer sketch (set of canonical 21-mers) from a FASTA file."""
-    sketch: set[str] = set()
+def sketch_fasta(fasta_path: Path, mod: int = 1) -> set[int]:
+    """Build a k-mer sketch (canonical 21-mer ints) from a FASTA file."""
+    sketch: set[int] = set()
     for _, seq in iter_fasta(fasta_path):
-        sketch |= kmers(seq.upper())
+        sketch |= kmers(seq.upper(), mod=mod)
     return sketch
 
 
-def load_or_build_sketch(fasta_path: Path, cache_dir: Path) -> set[str]:
-    """Build + cache assembly sketch as a newline-separated text file."""
+def load_or_build_sketch(fasta_path: Path, cache_dir: Path,
+                         mod: int = 1) -> set[int]:
+    """Build + cache assembly sketch as newline-separated k-mer ints.
+
+    The `sketch2_` filename version-bumps the cache format: earlier runs
+    cached string k-mers, which must not be read as int sketches.
+    """
     key = hashlib.md5(str(fasta_path).encode()).hexdigest()[:12]
-    cache = cache_dir / f"sketch_{key}.txt"
+    cache = cache_dir / f"sketch2_{key}_m{mod}.txt"
     if cache.exists():
-        return set(cache.read_text().splitlines())
-    print(f"  building sketch for {fasta_path.name} ...", file=sys.stderr)
-    sk = sketch_fasta(fasta_path)
-    cache.write_text("\n".join(sorted(sk)))
+        return {int(x) for x in cache.read_text().split()}
+    print(f"  building sketch for {fasta_path.name} (mod={mod}) ...",
+          file=sys.stderr)
+    sk = sketch_fasta(fasta_path, mod)
+    cache.write_text("\n".join(str(x) for x in sorted(sk)))
     return sk
 
 
@@ -182,27 +239,29 @@ def _fetch(url: str, dest: Path) -> Path:
     return dest
 
 
-def load_contaminant_sketches(cache_dir: Path,
-                               human_fasta: Path | None) -> dict[str, set[str]]:
-    """Return {name: kmer_set} for each enabled contaminant source."""
-    sketches: dict[str, set[str]] = {}
+def load_contaminant_sketches(
+        cache_dir: Path,
+        human_fasta: Path | None) -> dict[str, tuple[set[int], int]]:
+    """Return {name: (kmer_set, sketch_mod)} per contaminant source."""
+    sketches: dict[str, tuple[set[int], int]] = {}
 
     # phiX174
     phix = _fetch(PHIX_URL, cache_dir / "phiX174_genomic.fna.gz")
-    sketches["phiX174"] = load_or_build_sketch(phix, cache_dir)
+    sketches["phiX174"] = (load_or_build_sketch(phix, cache_dir), 1)
 
     # UniVec_Core (plain FASTA, no gz)
     uv = _fetch(UNIVEC_URL, cache_dir / "UniVec_Core.fna")
-    sketches["UniVec_Core"] = load_or_build_sketch(uv, cache_dir)
+    sketches["UniVec_Core"] = (load_or_build_sketch(uv, cache_dir), 1)
 
-    # Human (optional — large)
+    # Human (optional — subsampled; see SKETCH_MOD)
     if human_fasta is not None:
         if not human_fasta.exists():
             print(f"WARNING: --human-fasta {human_fasta} not found; "
                   f"skipping human screen", file=sys.stderr)
         else:
-            sketches["human_GRCh38"] = load_or_build_sketch(
-                human_fasta, cache_dir)
+            sketches["human_GRCh38"] = (
+                load_or_build_sketch(human_fasta, cache_dir,
+                                     mod=SKETCH_MOD), SKETCH_MOD)
 
     return sketches
 
@@ -224,6 +283,56 @@ def is_chordate(meta: dict) -> bool:
     if meta.get("phylum"):
         return meta["phylum"] == "Chordata"
     return meta.get("group") in _CHORDATE_GROUPS
+
+
+# ---------------------------------------------------------------------------
+# Parallel fragment screen
+# ---------------------------------------------------------------------------
+# Populated in main() BEFORE the fork pool starts; workers inherit these
+# copy-on-write.  The big contaminant sketches are read-only, so forking
+# avoids both pickling them and duplicating their pages.
+_FRAG_PATH = None
+_OFFSETS: dict[str, int] = {}
+_LABELS: dict[str, dict] = {}
+_CONT: dict[str, tuple[set[int], int]] = {}
+_MAX_AMB = MAX_AMB_FRAC
+_MAX_HIT = MAX_CONT_HIT
+
+
+def _screen_chunk(fids: list[str]) -> tuple[list, list]:
+    """Screen a chunk of frag_ids -> (rejected_rows, contam_hits)."""
+    out_rej: list = []
+    out_hits: list = []
+    with open(_FRAG_PATH, "rb") as fh:
+        for fid in fids:
+            meta = _LABELS[fid]
+            seq = _read_seq_at(fh, _OFFSETS[fid])
+            # Layer 1: ambiguity gate
+            amb = (sum(1 for c in seq if c not in "ACGT")
+                   / max(len(seq), 1))
+            if amb > _MAX_AMB:
+                out_rej.append({"frag_id": fid,
+                                "reason": "high_ambiguity",
+                                "detail": f"amb_frac={amb:.3f}"})
+                continue
+            if not _CONT:
+                continue
+            # Layer 2: known contaminants (human sketch skipped for
+            # chordate fragments -- see is_chordate)
+            frag_k = kmers(seq)
+            chordate = is_chordate(meta)
+            hit = None
+            hit_score = 0.0
+            for cname, (csk, cmod) in _CONT.items():
+                if cname == "human_GRCh38" and chordate:
+                    continue
+                sc = containment(frag_k, csk, cmod)
+                if sc > _MAX_HIT and sc > hit_score:
+                    hit, hit_score = cname, sc
+            if hit is not None:
+                out_hits.append(
+                    (meta["accession"], fid, hit, hit_score))
+    return out_rej, out_hits
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +361,10 @@ def main():
                          "fragments are kept (default 0.5)")
     ap.add_argument("--skip-contaminant-check", action="store_true",
                     help="skip layer 2 (known contaminants)")
+    ap.add_argument("--workers", type=int,
+                    default=min(32, os.cpu_count() or 1),
+                    help="parallel fragment-screen workers (fork pool; "
+                         "default min(32, ncpu))")
     args = ap.parse_args()
 
     args.outdir.mkdir(parents=True, exist_ok=True)
@@ -275,40 +388,32 @@ def main():
         cont_sketches = load_contaminant_sketches(cache_dir, args.human_fasta)
         print(f"  contaminant sources: {list(cont_sketches.keys())}")
 
-    # Screen each fragment
+    # Screen each fragment (parallel: the fork pool inherits the
+    # read-only index, labels and sketches copy-on-write).
+    global _FRAG_PATH, _OFFSETS, _LABELS, _CONT, _MAX_AMB, _MAX_HIT
+    _FRAG_PATH, _OFFSETS, _LABELS, _CONT = (
+        args.fragments, offsets, labels, cont_sketches)
+    _MAX_AMB, _MAX_HIT = args.max_amb_frac, args.max_cont_hit
+
     rejected: list[dict] = []
     # Contaminant hits are held per accession: an accession that is itself a
     # contaminant species is exempted wholesale in the post-pass below.
     pending_contam: dict[str, list] = {}
 
-    for fid, meta in labels.items():
-        seq = read_seq_at(args.fragments, offsets[fid])
-        seq_upper = seq.upper()
-
-        # Layer 1: ambiguity gate
-        amb = sum(1 for c in seq_upper if c not in "ACGT") / max(len(seq_upper), 1)
-        if amb > args.max_amb_frac:
-            rejected.append({"frag_id": fid, "reason": "high_ambiguity",
-                             "detail": f"amb_frac={amb:.3f}"})
-            continue
-
-        frag_k = kmers(seq_upper)
-
-        # Layer 2: known contaminants (human sketch skipped for
-        # chordate fragments — see is_chordate)
-        if not args.skip_contaminant_check:
-            chordate = is_chordate(meta)
-            hit = None
-            hit_score = 0.0
-            for cname, csk in cont_sketches.items():
-                if cname == "human_GRCh38" and chordate:
-                    continue
-                sc = containment(frag_k, csk)
-                if sc > args.max_cont_hit and sc > hit_score:
-                    hit, hit_score = cname, sc
-            if hit is not None:
-                pending_contam.setdefault(meta["accession"], []).append(
-                    (fid, hit, hit_score))
+    fids = list(labels)
+    chunk_sz = max(256, len(fids) // (args.workers * 8) or 1)
+    chunks = [fids[i:i + chunk_sz]
+              for i in range(0, len(fids), chunk_sz)]
+    if args.workers > 1 and len(chunks) > 1:
+        ctx = mp.get_context("fork")
+        with ctx.Pool(args.workers) as pool:
+            results = pool.map(_screen_chunk, chunks)
+    else:
+        results = [_screen_chunk(c) for c in chunks]
+    for rej, hits in results:
+        rejected.extend(rej)
+        for acc, fid, src, sc in hits:
+            pending_contam.setdefault(acc, []).append((fid, src, sc))
 
     # Accessions that are themselves a contaminant species trip the
     # contaminant screen on most of their fragments (e.g. phiX174 sampled as
@@ -342,9 +447,9 @@ def main():
     # Emit passing fragments FASTA
     out_fna = args.outdir / "fragments_screened.fna"
     pass_set = set(pass_ids)
-    with open(out_fna, "w") as ff:  # pass_set kept for label filtering below
-        for fid, seq in ((fid, read_seq_at(args.fragments, offsets[fid]))
-                         for fid in pass_ids):
+    with open(out_fna, "w") as ff, open(args.fragments, "rb") as fh:
+        for fid in pass_ids:  # pass_set kept for label filtering below
+            seq = _read_seq_at(fh, offsets[fid])
             ff.write(f">{fid}\n")
             for i in range(0, len(seq), 70):
                 ff.write(seq[i:i + 70] + "\n")

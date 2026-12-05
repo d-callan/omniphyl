@@ -1125,7 +1125,8 @@ def test_contaminant_screen():
     old_argv, old_loader = sys.argv, sc.load_contaminant_sketches
     sys.argv = ["screen_contaminants.py", "--fragments", str(fna),
                 "--labels", str(lab), "--outdir", str(out)]
-    sc.load_contaminant_sketches = lambda cd, hf: {"fake": sc.kmers(contam_seq)}
+    sc.load_contaminant_sketches = lambda cd, hf: {
+        "fake": (sc.kmers(contam_seq), 1)}
     try:
         sc.main()
         ran = True

@@ -25,6 +25,8 @@ export PY TOL ART OMNIPHYL N_SHARDS
 #    --workers 18 = 144 threads on 144 Grace cores per node.
 srun --ntasks-per-node=8 bash -c '
   i=$SLURM_PROCID
+  # resume guard: a shard that already wrote fragments.fna is done
+  [[ -s $TOL/corpus_v1/shards/shard_$i/fragments.fna ]] && exit 0
   $PY $OMNIPHYL/scripts/fetch_refseq_corpus.py \
     --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
     --offline-cache $TOL/cache \
@@ -70,4 +72,5 @@ $PY "$OMNIPHYL/scripts/pack_corpus.py" \
   --labels screened/labels_screened.tsv \
   --out "$TOL/corpus_v1/corpus.packed"
 cp screened/screen_manifest.json manifest.json "$ART/" 2>/dev/null || true
+echo "corpus_v1 packed -> $TOL/corpus_v1/corpus.packed"
 echo "corpus_v1 packed -> $TOL/corpus_v1/corpus.packed"
