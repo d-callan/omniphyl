@@ -1085,12 +1085,15 @@ def tax_domain_fallback(tax: dict, group: str) -> dict:
     return rec
 
 
-# uncultured/metagenome placeholder species names are shared across
-# thousands of unrelated MAGs -- emitting them as species/genus labels
-# would teach a fake class (plan sec 2.2). Bare 'Candidatus' alone is a
+# uncultured/metagenome placeholder names are shared across thousands
+# of unrelated MAGs / environmental isolates -- emitting them as
+# species/genus labels would teach a fake class (plan sec 2.2). This
+# is the audit contract verbatim (search semantics): names containing
+# these terms anywhere are placeholders. Bare 'Candidatus' alone is a
 # placeholder; 'Candidatus Foo' is a real named status and stays.
 PLACEHOLDER_RE = re.compile(
-    r"^(uncultured|unidentified|metagenome|candidatus\s*$)", re.I)
+    r"uncultured|unidentified|unclassified|metagenom|environmental"
+    r"|^\s*candidatus\s*$", re.I)
 # Species rank is stricter: 'Candidatus Foo' / 'Candidatus Foo sp.'
 # carry only genus info (unnamed-species placeholders) and mask to '';
 # named 'Candidatus Foo bar' species stay.  Mirrors
@@ -1119,7 +1122,7 @@ def merge_taxonomy(row: dict, tax_map: dict) -> tuple[dict, str]:
            "gtdb" if n_gtdb else "none")
     for rk in ("genus", "species"):
         v = merged.get(rk) or ""
-        if (PLACEHOLDER_RE.match(v)
+        if (PLACEHOLDER_RE.search(v)
                 or (rk == "species"
                     and SPECIES_CANDIDATUS_RE.match(v))):
             merged[rk] = ""

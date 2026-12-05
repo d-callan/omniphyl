@@ -75,10 +75,13 @@ def main() -> int:
     ap.add_argument("--euk-coding-lo", type=float, default=0.30)
     # ceiling derives from fetch's EUK_STRATA quotas, not a chosen
     # aesthetic: cds 0.35 (all coding-labelled) + boundary 0.25
-    # (worst case every boundary window is frac>=0.5) = 0.60; fungi
-    # legitimately reach ~0.57, so 0.62 leaves real headroom while
-    # still catching an all-coding-dominated corpus
-    ap.add_argument("--euk-coding-hi", type=float, default=0.62)
+    # (worst case every boundary window is frac>=0.5) = 0.60, plus
+    # rest-fill drawing cds/boundary pool leftovers first (~0.02) and
+    # organelle seqids (mito ~all-CDS -> all-coding windows, a few %
+    # for mito-rich groups like fungi).  Empirically CDS-dense groups
+    # legitimately land ~0.65-0.68, so 0.75 keeps headroom while still
+    # catching a collapsed-strata / all-coding corpus (~0.9+)
+    ap.add_argument("--euk-coding-hi", type=float, default=0.75)
     ap.add_argument("--domain-min-windows", type=int, default=20)
     ap.add_argument("--domain-head-k", type=int, default=512)
     ap.add_argument("--report", type=Path, default=None)
