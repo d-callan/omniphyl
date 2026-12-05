@@ -3,6 +3,7 @@
 #SBATCH -p gh
 #SBATCH -N 4 -n 4
 #SBATCH -t 16:00:00
+#SBATCH --requeue
 #SBATCH -o stage1_train.%j.out
 # 03_train_stage1_gh.sbatch -- distributed Stage-1 OmniPhyl-ToL
 # training on 4 x GH200 (plan sec 4.4): ~8.4M windows, 30 epochs,

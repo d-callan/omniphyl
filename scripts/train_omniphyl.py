@@ -1004,6 +1004,15 @@ def main():
     del (meta, train_meta, val_meta, cont_train, cont_val,
          annot_train, annot_val, rep_train, rep_val)
     gc.collect()
+    # Then freeze every surviving object into the permanent GC
+    # generation: forked dataloader workers run their own cyclic GC,
+    # which otherwise writes gc_refs headers into pages inherited from
+    # the parent and slowly copy-on-write-duplicates the whole heap in
+    # each worker (SIGKILL at ~175 GB observed mid-epoch with 16
+    # workers). Frozen objects are never scanned, so their pages stay
+    # shared. Must run BEFORE the first DataLoader iteration -- workers
+    # fork lazily on iter(), not at construction.
+    gc.freeze()
 
     train_ld = DataLoader(train_ds, args.batch_size,
                           shuffle=train_sampler is None,
