@@ -1804,6 +1804,52 @@ def slice_assembly(row: dict, gdir: Path, args, cache: Path):
                 n_win = max(1, round(
                     seq_budget / ((args.frag_len_min
                                    + args.frag_len_max) / 2)))
+                # CDS-anchored augmentation: on CDS-poor genomes
+                # (vertebrate exomes ~1-2% of sequence, exons ~150bp vs
+                # 500bp windows) uniform oversampling cannot supply the
+                # cds/boundary quotas at ANY factor -- pools starve and
+                # the release backfills with intron/intergenic, giving
+                # ~natural density (audit euk_coding_share).  Anchor
+                # extra candidates on CDS intervals so the pools fill;
+                # stratified_pick still caps every stratum at quota,
+                # so seq_budget and strata ceilings are unchanged.
+                cds_ivs = feats.get(seqid, {}).get("cds") or []
+                if cds_ivs:
+                    fmin, fmax = args.frag_len_min, args.frag_len_max
+                    L = len(seq)
+                    # a >=0.9-frac window needs ~450bp of contiguous CDS
+                    # inside it; only long intervals can host one
+                    long_ivs = [iv for iv in cds_ivs
+                                if iv[1] - iv[0] >= int(0.9 * fmin)]
+                    for _ in range(2 * n_win):
+                        if not long_ivs:
+                            break
+                        a, b = rng.choice(long_ivs)
+                        fl = rng.randint(fmin, fmax)
+                        lo, hi = max(0, b - fl), min(a, L - fl)
+                        s = (rng.randint(lo, hi) if hi > lo
+                             else max(0, min(L - fl, a)))
+                        e = min(s + fl, L)
+                        frag = seq[s:e]
+                        st = stats_of(s, e)
+                        if st is not None and frag not in seen_frag:
+                            seen_frag.add(frag)
+                            cands.append((s, e, frag, st))
+                    # windows centered on ANY cds interval land mostly
+                    # in the boundary stratum (short exons -> frac<0.9)
+                    for _ in range(n_win // 2):
+                        a, b = rng.choice(cds_ivs)
+                        fl = rng.randint(fmin, fmax)
+                        s = max(0, min(L - fl,
+                                       (a + b) // 2 - fl // 2
+                                       + rng.randint(-fl // 4,
+                                                     fl // 4)))
+                        e = min(s + fl, L)
+                        frag = seq[s:e]
+                        st = stats_of(s, e)
+                        if st is not None and frag not in seen_frag:
+                            seen_frag.add(frag)
+                            cands.append((s, e, frag, st))
                 cands = stratified_pick(cands, n_win, rng)
             elif bfrac > 0:
                 def _frac(st):

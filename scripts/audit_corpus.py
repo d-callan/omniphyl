@@ -73,7 +73,12 @@ def main() -> int:
                     help="fraction of each group's planned accessions "
                          "required in labels when --plan is given")
     ap.add_argument("--euk-coding-lo", type=float, default=0.30)
-    ap.add_argument("--euk-coding-hi", type=float, default=0.55)
+    # ceiling derives from fetch's EUK_STRATA quotas, not a chosen
+    # aesthetic: cds 0.35 (all coding-labelled) + boundary 0.25
+    # (worst case every boundary window is frac>=0.5) = 0.60; fungi
+    # legitimately reach ~0.57, so 0.62 leaves real headroom while
+    # still catching an all-coding-dominated corpus
+    ap.add_argument("--euk-coding-hi", type=float, default=0.62)
     ap.add_argument("--domain-min-windows", type=int, default=20)
     ap.add_argument("--domain-head-k", type=int, default=512)
     ap.add_argument("--report", type=Path, default=None)
