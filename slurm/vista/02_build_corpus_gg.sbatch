@@ -25,8 +25,11 @@ export PY TOL ART OMNIPHYL N_SHARDS
 #    --workers 18 = 144 threads on 144 Grace cores per node.
 srun --ntasks-per-node=8 bash -c '
   i=$SLURM_PROCID
-  # resume guard: a shard that already wrote fragments.fna is done
-  [[ -s $TOL/corpus_v1/shards/shard_$i/fragments.fna ]] && exit 0
+  # resume guard: manifest.json is the LAST write of this task
+  # (fragments.fna and labels.tsv land before Pfam; labels.tsv is then
+  # rewritten with domain_ids) -- a shard killed mid-Pfam still has
+  # fragments.fna, so guarding on it would wrongly skip it.
+  [[ -s $TOL/corpus_v1/shards/shard_$i/manifest.json ]] && exit 0
   $PY $OMNIPHYL/scripts/fetch_refseq_corpus.py \
     --from-plan $ART/tol_v1_selection.tsv --shard $i/$N_SHARDS \
     --offline-cache $TOL/cache \
@@ -37,12 +40,15 @@ srun --ntasks-per-node=8 bash -c '
 '
 
 # 2. Deterministic shard merge (shard index order = plan order).
+#    resume guard: skip the ~30 GB cat if a previous attempt merged.
 cd "$TOL/corpus_v1"
-cat $(for i in $(seq 0 $((N_SHARDS - 1))); do
-     echo shards/shard_$i/fragments.fna; done) > fragments.fna
-head -1 shards/shard_0/labels.tsv > labels.tsv
-for i in $(seq 0 $((N_SHARDS - 1))); do
-  tail -n +2 shards/shard_$i/labels.tsv; done >> labels.tsv
+if [[ ! -s fragments.fna || ! -s labels.tsv ]]; then
+  cat $(for i in $(seq 0 $((N_SHARDS - 1))); do
+       echo shards/shard_$i/fragments.fna; done) > fragments.fna
+  head -1 shards/shard_0/labels.tsv > labels.tsv
+  for i in $(seq 0 $((N_SHARDS - 1))); do
+    tail -n +2 shards/shard_$i/labels.tsv; done >> labels.tsv
+fi
 
 # 3. Clade-aware contaminant screen (UniVec + phiX174 + GRCh38 for
 #    non-chordate rows; screen_manifest.json records every rejection).
@@ -53,10 +59,13 @@ ln -sf "$TOL/cache/screen/phiX174_genomic.fna.gz" \
        screened/_screen_cache/phiX174_genomic.fna.gz
 ln -sf "$TOL/cache/screen/UniVec_Core.fna" \
        screened/_screen_cache/UniVec_Core.fna
-$PY "$OMNIPHYL/scripts/screen_contaminants.py" \
-  --fragments fragments.fna --labels labels.tsv \
-  --outdir screened \
-  --human-fasta "$TOL/cache/raw_genomes/GCF_000/GCF_000001405.40.fna.gz"
+if [[ ! -s screened/screen_manifest.json ]]; then
+  $PY "$OMNIPHYL/scripts/screen_contaminants.py" \
+    --fragments fragments.fna --labels labels.tsv \
+    --outdir screened \
+    --workers "${SCREEN_WORKERS:-96}" \
+    --human-fasta "$TOL/cache/raw_genomes/GCF_000/GCF_000001405.40.fna.gz"
+fi
 
 # 4. HARD QC GATE: any broken invariant exits nonzero and the
 #    afterok chain dies before a single GPU second is spent.
@@ -67,10 +76,13 @@ $PY "$OMNIPHYL/scripts/audit_corpus.py" \
   --report "$ART/corpus_qc_report.json"
 
 # 5. Pack to the mmap binary store (~9 GB) + archive artifacts.
-$PY "$OMNIPHYL/scripts/pack_corpus.py" \
-  --fragments screened/fragments_screened.fna \
-  --labels screened/labels_screened.tsv \
-  --out "$TOL/corpus_v1/corpus.packed"
+#    resume guard: meta.json is the packer's last write.
+if [[ ! -f "$TOL/corpus_v1/corpus.packed/meta.json" ]]; then
+  $PY "$OMNIPHYL/scripts/pack_corpus.py" \
+    --fragments screened/fragments_screened.fna \
+    --labels screened/labels_screened.tsv \
+    --out "$TOL/corpus_v1/corpus.packed"
+fi
 cp screened/screen_manifest.json manifest.json "$ART/" 2>/dev/null || true
 echo "corpus_v1 packed -> $TOL/corpus_v1/corpus.packed"
 echo "corpus_v1 packed -> $TOL/corpus_v1/corpus.packed"
