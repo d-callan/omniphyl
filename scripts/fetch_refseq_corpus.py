@@ -1853,10 +1853,18 @@ def write_plan(rows: list[dict], path: Path) -> None:
                        + [lin.get(rk, "") for rk in RANKS])
 
 
-def load_plan(path: Path) -> list[dict]:
+def load_plan(path: Path,
+              exclude_accs: set[str] | None = None) -> list[dict]:
+    # normalize: a versioned list must also drop unversioned plan
+    # accessions (and vice versa), same as audit_corpus.load_exclusions
+    exclude_accs = {a for e in (exclude_accs or set())
+                    for a in (e, e.split(".")[0])}
     rows = []
     with open(path, encoding="utf-8", errors="replace") as pf:
         for r in csv.DictReader(pf, delimiter="\t"):
+            acc = r.get("accession") or r.get("assembly_accession") or ""
+            if acc in exclude_accs or acc.partition(".")[0] in exclude_accs:
+                continue
             # refiner plans use assembly_accession/source instead of
             # accession/seq_source; accept either
             row = {"assembly_accession": (r.get("accession")
@@ -2157,6 +2165,7 @@ def main():
             ln = ln.strip()
             if ln and not ln.startswith("#"):
                 user_excl.add(ln)
+                user_excl.add(ln.split(".")[0])
         print(f"exclude-accessions: {len(user_excl)} "
               f"<- {args.exclude_accessions}")
     excl_all = base_accs | user_excl
@@ -2181,7 +2190,7 @@ def main():
     gb_levels = set(args.genbank_levels.split(","))
     selected = []
     if args.from_plan:
-        selected = load_plan(args.from_plan)
+        selected = load_plan(args.from_plan, exclude_accs=excl_all)
         print(f"from-plan: {len(selected)} assemblies "
               f"<- {args.from_plan}")
     for g in ([] if args.from_plan else args.groups):
