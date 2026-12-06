@@ -33,6 +33,6 @@ mkdir -p "$OUT"
   --val-only \
   --num-workers 8 \
   --batch-size 512 \
-  ${FLAGS}
+  ${FLAGS:-}
 
 echo "eval -> $OUT/results.json"
