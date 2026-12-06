@@ -16,19 +16,23 @@ ENV=${ENV:-$WORK/envs/omniphyl-arm64}
 TOL=${TOL:-$SCRATCH/omniphyl-tol}
 ART=${ART:-$WORK/omniphyl-tol/artifacts}
 RUN=${RUN:-$TOL/runs/stage1_tol_v1}
+# Point CKPT at a frozen copy (e.g. best_ep8.pt) when training is
+# concurrently resumed -- best.pt can be replaced mid-eval otherwise.
+CKPT=${CKPT:-$RUN/best.pt}
 PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
 
 cd "$OMNIPHYL"
-OUT="$ART/eval_pilot_stage1"
+OUT=${OUT:-$ART/eval_pilot_stage1}
 mkdir -p "$OUT"
 
 "$PY" scripts/eval_pilot.py \
-  --model "$RUN/best.pt" \
+  --model "$CKPT" \
   --labels "$TOL/corpus_v1/screened/labels_screened.tsv" \
   --fragments "$TOL/corpus_v1/screened/fragments_screened.fna" \
   --outdir "$OUT" \
   --val-only \
   --num-workers 8 \
-  --batch-size 512
+  --batch-size 512 \
+  ${FLAGS}
 
 echo "eval -> $OUT/results.json"

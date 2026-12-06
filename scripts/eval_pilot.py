@@ -78,10 +78,44 @@ from train_omniphyl import (OmniPhyl, FragmentDataset, build_cell_lut,
 # already inserted that path onto sys.path above.
 from omniphyl.encode import STOPS, STARTS, scan_transition  # noqa: E402
 from omniphyl.model import (ancestor_chains, build_parent_of,  # noqa: E402
-                            path_scores)
+                            path_scores, anc_path_scores,
+                            entropy_window_weights)
 
 RANK_ORDER = RANKS  # domain -> ... -> species
-TOPK_CONS = 512     # sparse log-prob entries stored per frag per rank
+
+
+def pool_argmax(mean_logp: np.ndarray, prior: np.ndarray | None,
+                pool_tau: float) -> int:
+    """Argmax class id of a pooled mean-logp vector with the flat prior
+    applied exactly ONCE per evidence unit (I1 fix: previously the
+    prior was multiplied per window inside exp(logp) pooling).
+    Class 0 (OOV mask) is excluded from the vote."""
+    v = np.asarray(mean_logp, dtype=np.float64).copy()
+    if pool_tau and prior is not None:
+        v = v + pool_tau * prior[:len(v)]
+    v[0] = -np.inf
+    return int(np.argmax(v))
+
+
+def species_within_genus_acc(idxs: list[int], all_preds: dict,
+                             all_true: dict) -> dict:
+    """Species accuracy conditioned on the genus call being correct.
+
+    Separates 'wrong genus' errors (real generalization failure) from
+    'wrong congener inside the right genus' errors (species-head
+    crowding), which need different fixes."""
+    if "genus" not in all_preds or "species" not in all_preds:
+        return {"acc": None, "n": 0}
+    sel = [i for i in idxs
+           if all_true["genus"][i] != 0
+           and all_preds["genus"][i] == all_true["genus"][i]
+           and all_true["species"][i] != 0]
+    if not sel:
+        return {"acc": None, "n": 0}
+    return {"acc": round(sum(all_preds["species"][i]
+                             == all_true["species"][i]
+                             for i in sel) / len(sel), 4),
+            "n": len(sel)}
 
 
 def load_labels(path: Path, keep: set | None = None,
@@ -264,6 +298,24 @@ def main():
                          "= the checkpoint's training --flat-prior-tau; "
                          "the trained logits are only meaningful WITH "
                          "this adjustment (they are prior-negated)")
+    ap.add_argument("--pool-prior-tau", type=float, default=0.0,
+                    help="flat prior weight added ONCE to pooled "
+                         "genome-consensus evidence (I1 fix): window "
+                         "likelihoods always pool prior-free; 0.0 = "
+                         "pure likelihood pooling (P0.1 default)")
+    ap.add_argument("--pool-weighting",
+                    choices=["uniform", "entropy"], default="uniform",
+                    help="multi-window pooling weighting: uniform mean "
+                         "logp, or entropy-weighted (1 - H/log C) to "
+                         "suppress uninformative windows (P0.2b)")
+    ap.add_argument("--reconcile-anc-alpha", type=float, default=1.0,
+                    help="ancestor-term weight in reconciled path "
+                         "scoring (own logp + alpha*mean ancestors); "
+                         "0.5 sharpens deep-rank calls (P0.3)")
+    ap.add_argument("--reconcile-hier-conf", action="store_true",
+                    help="confidence for reconciled calls = P(parent) "
+                         "* P(child|parent) hierarchical marginal "
+                         "(P0.3)")
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--jitter-rate", type=float, default=0.0,
                     help="SNP substitutions per position applied to eval "
@@ -377,6 +429,13 @@ def main():
     elif flat_tau:
         print(f"WARNING: ckpt trained with flat_prior_tau={flat_tau} "
               "but has no flat_log_prior — raw logits are prior-negated")
+    # Pool-level prior (added ONCE per accession, independent of the
+    # per-window --flat-prior-tau used for single-frag metrics).
+    flat_lp_np = {t: np.asarray(ckpt["flat_log_prior"][t],
+                                dtype=np.float64)
+                  for t in cls_targets
+                  if ckpt.get("flat_log_prior")
+                  and t in ckpt["flat_log_prior"]}
     model.to(device).eval()
 
     # Build reverse vocab (id -> name) for reporting
@@ -487,7 +546,14 @@ def main():
     consensus_pos = {i for i, fid in enumerate(frag_ids)
                      if fid_acc.get(fid) in eval_accs}
     cons_pos_list: list[int] = []
-    cons_logp: dict[str, list] = {t: [] for t in cls_targets}
+    # Dense per-accession accumulators (P0.1/P0.2): streaming exact
+    # logp sums replace the TOPK_CONS=512 sparse truncation that
+    # hard-zeroed any true species ranked below #512 in a window.
+    # acc_ent[acc][t] = {"all", "m1", "m20"} float64 logp sums +
+    # {"wall", "w20"} weight totals. M-membership is determined at
+    # ingest (dataset order = deterministic first-window/first-20).
+    acc_ent: dict[str, dict] = {}
+    acc_seen: dict[str, int] = {}
     # per-sibling conditional entropy (tree heads): the open-set signal —
     # unseen child clades of a known parent should produce near-uniform
     # conditionals over that parent's children
@@ -517,6 +583,17 @@ def main():
                     for r in cls_targets if chains[r].shape[1] > 1}
         print(f"reconciling ranks over NCBI parent map; "
               f"rootless classes per rank: {n_orphan}")
+    # P0.3 hierarchical-confidence sibling sets: rank-t classes
+    # grouped by their parent id at rank t-1 (P(c | parent) softmax
+    # denominators). Built once; only used when --reconcile-hier-conf.
+    sib_groups: dict[str, dict] = {}
+    if chains is not None and args.reconcile_hier_conf:
+        for ti, t in enumerate(cls_targets):
+            if ti == 0:
+                continue
+            col = chains[t][:, ti - 1]
+            sib_groups[t] = {int(g): np.nonzero(col == g)[0]
+                             for g in np.unique(col) if g > 0}
     recon_pred: dict[str, list] = {t: [] for t in cls_targets}
     recon_conf: dict[str, list] = {t: [] for t in cls_targets}
     min_anc: dict[str, list] = {t: [] for t in cls_targets}
@@ -539,6 +616,11 @@ def main():
                 for a in shuffle_aux & set(x):
                     x[a] = x[a][torch.randperm(bs, device=x[a].device)]
             z, logits = model(x)
+            # prior-free window likelihoods for pooled consensus
+            # (computed BEFORE the flat prior is added for single-frag
+            # metrics -- the prior must not be multiplied per window)
+            logp_lik = {t: F.log_softmax(logits[t], 1).cpu()
+                        for t in cls_targets}
             for t, lp in flat_lp.items():
                 logits[t] = logits[t] + flat_tau * lp.to(logits[t].device)
             if tree_po:
@@ -568,15 +650,48 @@ def main():
             if chains is not None:
                 for t in cls_targets:
                     ch = chains[t]
-                    # path-consistent call: mean logp along the full
-                    # NCBI ancestor path; col 0 (unknown) masked out
-                    s = path_scores(logp, ch, cls_targets)
+                    # path-consistent call: own logp + alpha-weighted
+                    # mean ancestor logp along the NCBI chain; col 0
+                    # (unknown) masked out
+                    s = anc_path_scores(logp, ch, cls_targets,
+                                        args.reconcile_anc_alpha)
                     s[:, 0] = -1e9
                     # s.max(1) returns (values, indices): the argmax
                     # class id is .indices, its path score is .values
                     rs, rp = s.max(1)
                     recon_pred[t].extend(rp.tolist())
-                    recon_conf[t].extend(torch.exp(rs).tolist())
+                    if (args.reconcile_hier_conf
+                            and t in sib_groups):
+                        # P0.3: confidence = P(parent) * P(c | parent)
+                        ti = cls_targets.index(t)
+                        pcol = ch[:, ti - 1]
+                        rp_np = rp.numpy()
+                        par_ids = torch.from_numpy(
+                            np.clip(pcol[rp_np], 0, None))
+                        p_par = logp[cls_targets[ti - 1]].exp().gather(
+                            1, par_ids[:, None]).squeeze(1)
+                        pcond = torch.ones(bs)
+                        for g in np.unique(pcol[rp_np]):
+                            if g <= 0:
+                                continue
+                            sel = (pcol[rp_np] == g)
+                            sib = sib_groups[t].get(int(g))
+                            if sib is None or not sel.any():
+                                continue
+                            ll = logp[t][sel][:, sib]
+                            pc = (ll - ll.logsumexp(
+                                1, keepdim=True)).exp()
+                            pos_ix = {int(c): k for k, c
+                                      in enumerate(sib)}
+                            ii = torch.tensor(
+                                [pos_ix.get(int(rp_np[r]), 0)
+                                 for r in np.nonzero(sel)[0]])
+                            pcond[sel] = pc.gather(
+                                1, ii[:, None]).squeeze(1)
+                        recon_conf[t].extend(
+                            (p_par * pcond).tolist())
+                    else:
+                        recon_conf[t].extend(torch.exp(rs).tolist())
                     # veto evidence: weakest ancestor prob of the raw
                     # argmax call (any shallower-rank rejection)
                     pmax = logp[t].argmax(1)
@@ -610,12 +725,24 @@ def main():
             for j in range(bs):
                 if pos + j in consensus_pos:
                     cons_pos_list.append(pos + j)
+                    acc = fid_acc.get(frag_ids[pos + j])
+                    ent = acc_ent.setdefault(acc, {})
+                    n_seen = acc_seen.get(acc, 0)
+                    acc_seen[acc] = n_seen + 1
                     for t in cls_targets:
-                        kk = min(TOPK_CONS, logp[t].size(1))
-                        v, i = torch.topk(logp[t][j], kk)
-                        cons_logp[t].append(
-                            (i.numpy().astype(np.int32),
-                             v.numpy().astype(np.float16)))
+                        row = logp_lik[t][j].numpy().astype(np.float64)
+                        s = ent.setdefault(t, {})
+                        w = (float(entropy_window_weights(
+                             row[None])[0])
+                             if args.pool_weighting == "entropy"
+                             else 1.0)
+                        s["all"] = s.get("all", 0.0) + w * row
+                        s["wall"] = s.get("wall", 0.0) + w
+                        if n_seen == 0:
+                            s["m1"] = row.copy()
+                        if n_seen < 20:
+                            s["m20"] = s.get("m20", 0.0) + w * row
+                            s["w20"] = s.get("w20", 0.0) + w
             pos += bs
 
     # -----------------------------------------------------------------------
@@ -995,10 +1122,16 @@ def main():
                   "annot_heads": annot_metrics(train_idxs)},
         "val": {"per_target": cls_metrics(val_idxs),
                 "annotation_heads": cont_metrics(val_idxs),
-                "annot_heads": annot_metrics(val_idxs, scan=True)},
+                "annot_heads": annot_metrics(val_idxs, scan=True),
+                "species_within_correct_genus_acc":
+                    species_within_genus_acc(
+                        val_idxs, all_preds, all_true)},
         "val_frag": {"per_target": cls_metrics(fragval_idxs),
                      "annotation_heads": cont_metrics(fragval_idxs),
-                     "annot_heads": annot_metrics(fragval_idxs)},
+                     "annot_heads": annot_metrics(fragval_idxs),
+                     "species_within_correct_genus_acc":
+                         species_within_genus_acc(
+                             fragval_idxs, all_preds, all_true)},
         "val_genus": {"per_target": cls_metrics(val_genus_idxs),
                       "annotation_heads": cont_metrics(val_genus_idxs),
                       "annot_heads": annot_metrics(val_genus_idxs)}}
@@ -1414,7 +1547,6 @@ def main():
         acc_to_local[fid_acc.get(frag_ids[gp], "")].append(li)
     acc_group = {acc: meta[frag_ids[cons_pos_list[l[0]]]].get("group", "")
                  for acc, l in acc_to_local.items()}
-    rng = np.random.default_rng(0)
 
     # fragments-per-genome distribution per group: contextualizes M=20 vs
     # "all" — a small-genome group where the corpus only sampled ~10 frags
@@ -1436,48 +1568,57 @@ def main():
     for r in fpg_rows:
         print(f"  {r}")
 
-    def pool_vote(t, take) -> int:
-        pooled: dict[int, float] = defaultdict(float)
-        for li in np.atleast_1d(take):
-            idx, val = cons_logp[t][li]
-            # topk values are sorted desc: val[-1] is the floor
-            # every non-topK class would contribute. Subtract it
-            # so stored entries are logp - floor; classes absent
-            # from a frag's topK then get 0 marginal advantage.
-            floor = float(val[-1])
-            for c, v in zip(idx.tolist(), val.tolist()):
-                pooled[c] += v - floor
-        return max(pooled.items(), key=lambda kv: kv[1])[0] if pooled else 0
+    # Dense pooled evidence per accession (I2 fix): exact per-window
+    # log-likelihood sums — no TOPK floor, so a species ranked #600 in
+    # one window still contributes evidence instead of being floored.
+    # M1 = first window, M20 = first 20 windows, all = every window
+    # (dataset order; deterministic across runs).
+    M_FIELDS = (("M1", "m1", None), ("M20", "m20", "w20"),
+                ("all", "all", "wall"))
+
+    def pool_dense(acc, t, field, wfield):
+        s = acc_ent.get(acc, {}).get(t)
+        if s is None or field not in s:
+            return None
+        v = s[field]
+        if wfield is not None:
+            v = v / max(s.get(wfield, 1.0), 1e-9)
+        return v
+
+    def pool_vote(t, acc, field, wfield) -> int:
+        v = pool_dense(acc, t, field, wfield)
+        if v is None:
+            return 0
+        return pool_argmax(v, flat_lp_np.get(t),
+                           args.pool_prior_tau)
 
     consensus: dict[str, dict] = {}
     consensus_by_group: dict[str, dict] = defaultdict(dict)
     cbg_rows = ["group\trank\tM\tacc\tn_genomes"]
     print("\nGenome consensus accuracy (held-out accessions):")
     for t in cls_targets:
-        if not cons_logp[t]:
+        if not any(t in ent for ent in acc_ent.values()):
             continue
         per_m = {}
-        for m in (1, 5, 20, 0):
+        for key, field, wfield in M_FIELDS:
             correct = total = 0
             grp_stat: dict[str, list] = defaultdict(lambda: [0, 0])
             for acc, locs in acc_to_local.items():
                 gi = cons_pos_list[locs[0]]
                 if all_true[t][gi] == 0:
                     continue
-                take = (locs if m == 0 else
-                        rng.choice(locs, min(m, len(locs)), replace=False))
-                pred_c = pool_vote(t, take)
+                pred_c = pool_vote(t, acc, field, wfield)
                 hit = int(pred_c == all_true[t][gi])
                 correct += hit
                 total += 1
                 grp_stat[acc_group[acc]][0] += hit
                 grp_stat[acc_group[acc]][1] += 1
-            key = "all" if m == 0 else f"M{m}"
-            per_m[key] = {"acc": round(correct / total, 4) if total else None,
-                          "n_genomes": total}
+            per_m[key] = {"acc": round(correct / total, 4)
+                          if total else None, "n_genomes": total}
             for g, (hit, n) in sorted(grp_stat.items()):
                 consensus_by_group[g].setdefault(t, {})[key] = {
-                    "acc": round(hit / n, 4) if n else None, "n_genomes": n}
+                    "acc": round(hit / n, 4) if n else None,
+                    "n_genomes": n}
                 cbg_rows.append(f"{g}\t{t}\t{key}\t"
                                 f"{round(hit / n, 4) if n else ''}\t{n}")
         consensus[t] = per_m
@@ -1494,66 +1635,67 @@ def main():
             f"{t}:{ranks[t]['all']['acc']}(n={ranks[t]['all']['n_genomes']})"
             for t in cls_targets if t in ranks))
 
-    # Reconciled consensus: pool first, then score each rank-t class by
-    # the mean pooled evidence along its NCBI ancestor path — the same
-    # cross-rank veto as the per-frag reconciler, applied to aggregated
-    # genome-level posteriors.
+    # Reconciled consensus: pool first, then score each rank-t class
+    # by own pooled evidence + alpha * mean ancestor evidence — the
+    # same cross-rank veto as the per-frag reconciler, applied to
+    # aggregated genome-level posteriors (with the pool-level prior
+    # applied once if --pool-prior-tau > 0).
     if chains is not None:
         n_cls = {t: n_classes[t] for t in cls_targets}
         recon_cons: dict[str, dict] = {}
         print("\nReconciled genome consensus (held-out accessions):")
         for t in cls_targets:
-            if not cons_logp[t]:
+            if not any(t in ent for ent in acc_ent.values()):
                 continue
             ch = chains[t]
             per_m = {}
-            for m in (1, 20, 0):
+            for key, field, wfield in M_FIELDS:
                 correct = total = 0
                 for acc, locs in acc_to_local.items():
                     gi = cons_pos_list[locs[0]]
                     if all_true[t][gi] == 0:
                         continue
-                    take = (locs if m == 0 else
-                            rng.choice(locs, min(m, len(locs)),
-                                       replace=False))
-                    # dense pooled logp (floor-subtracted) per rank
+                    # dense pooled logp per rank (prior added ONCE)
                     dense: dict[str, np.ndarray] = {}
                     for t2 in cls_targets:
-                        if not cons_logp[t2]:
+                        v = pool_dense(acc, t2, field, wfield)
+                        if v is None:
                             continue
-                        d = np.zeros(n_cls[t2], dtype=np.float64)
-                        for li in np.atleast_1d(take):
-                            idx, val = cons_logp[t2][li]
-                            floor = float(val[-1])
-                            np.add.at(d, idx, val - floor)
-                        dense[t2] = d
+                        if (args.pool_prior_tau
+                                and t2 in flat_lp_np):
+                            v = v + args.pool_prior_tau \
+                                * flat_lp_np[t2][:len(v)]
+                        dense[t2] = v
                     if t not in dense:
                         continue
-                    # mean pooled evidence along each class's ancestor
-                    # path (cols of ch); unusable ancestors (id<=0)
-                    # drop out of the mean like path_scores
-                    score = np.zeros(len(dense[t]))
-                    denom = np.zeros(len(dense[t]))
-                    for j, rj in enumerate(cls_targets):
-                        if j > ch.shape[1] - 1 or rj not in dense:
-                            break
-                        ids = np.clip(ch[:, j], 0, len(dense[rj]) - 1)
+                    ri = ch.shape[1] - 1
+                    own = dense[t]
+                    accsc = np.zeros(len(own))
+                    den = np.zeros(len(own))
+                    for j in range(ri):
+                        rj = cls_targets[j]
+                        if rj not in dense:
+                            continue
+                        ids = np.clip(ch[:, j], 0,
+                                      len(dense[rj]) - 1)
                         ok = ch[:, j] > 0
-                        score[ok] += dense[rj][ids[ok]]
-                        denom[ok] += 1
-                    score[denom == 0] = -np.inf
-                    score[0] = -np.inf
-                    pred_c = int(np.argmax(
-                        score / np.maximum(denom, 1)))
+                        accsc[ok] += dense[rj][ids[ok]]
+                        den[ok] += 1
+                    am = accsc / np.maximum(den, 1)
+                    am[den == 0] = 0
+                    sc = own + args.reconcile_anc_alpha * am
+                    sc[0] = -np.inf
+                    pred_c = int(np.argmax(sc))
                     correct += int(pred_c == all_true[t][gi])
                     total += 1
-                key = "all" if m == 0 else f"M{m}"
                 per_m[key] = {"acc": round(correct / total, 4)
-                              if total else None, "n_genomes": total}
+                              if total else None,
+                              "n_genomes": total}
             recon_cons[t] = per_m
             print(f"  {t:10s}  " + "  ".join(
                 f"{k}={v['acc']}" for k, v in per_m.items()))
-        results.setdefault("reconciled", {})["genome_consensus"] = recon_cons
+        results.setdefault("reconciled", {})[
+            "genome_consensus"] = recon_cons
 
     # -----------------------------------------------------------------------
     # Write full results JSON

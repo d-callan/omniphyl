@@ -13,6 +13,7 @@ New inference-facing API:
 """
 from __future__ import annotations
 
+import math
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -617,6 +618,48 @@ def path_scores(logp: dict, chain: np.ndarray,
     return score
 
 
+def entropy_window_weights(logp: np.ndarray) -> np.ndarray:
+    """Per-window pooling weights = 1 - H / log C (P0.2b).
+
+    A window whose posterior is near-uniform over the known classes
+    contributes ~0 evidence to a pooled multi-window call; a confident
+    window contributes ~1. The weight is independent of class index so
+    log-likelihood pooling stays exact.
+    """
+    lp = np.asarray(logp, dtype=np.float64)
+    C = max(lp.shape[1] - 1, 1)            # exclude the class-0 mask
+    p = np.exp(np.clip(lp, -80.0, 0.0))
+    h = -(p * lp).sum(1) / math.log(C)
+    return np.clip(1.0 - h, 0.0, 1.0)
+
+
+def anc_path_scores(logp: dict[str, torch.Tensor], chain: np.ndarray,
+                    ranks: list[str],
+                    anc_alpha: float = 1.0) -> torch.Tensor:
+    """path_scores with an alpha-weighted ancestor term (P0.3).
+
+    score(c) = logp_t(c) + anc_alpha * mean_{j<t} logp_j(anc_j(c))
+
+    anc_alpha = 0 recovers plain per-rank argmax scoring; anc_alpha = 1
+    keeps full ancestor evidence but weights own-rank evidence equally
+    rather than diluting it 1/7 as the legacy unweighted mean did.
+    Classes with no usable ancestor evidence keep score = own logp
+    (the plain-mean path_scores left them at -inf).
+    """
+    ch = torch.from_numpy(chain)
+    ri = ch.size(1) - 1                     # last col = self at rank t
+    own = logp[ranks[ri]] if ranks[ri] in logp else 0.0
+    valid = ch[:, :ri] > 0
+    denom = valid.sum(1).float()
+    acc = torch.zeros(next(iter(logp.values())).size(0), ch.size(0))
+    for j in range(ri):
+        ids = ch[:, j].clamp(min=0)
+        g = logp[ranks[j]][:, ids]
+        acc += g * valid[:, j].float()
+    anc_mean = acc / denom.clamp(min=1).unsqueeze(0)
+    return own + anc_alpha * anc_mean
+
+
 # -------------------------------------------------------- predictor -----
 
 
@@ -788,13 +831,20 @@ class OmniPhylPredictor:
 
     def predict_sequences(self, seqs: list[str], batch_size: int = 256,
                           virtual_joined: bool = False,
-                          return_window_tax: bool = True
+                          return_window_tax: bool = True,
+                          apply_prior: bool = True
                           ) -> BatchPredictions:
         """seqs -> stacked numpy predictions for all available heads.
 
         return_window_tax=False skips materializing per-window logp /
         p_ood entirely (taxonomy callers that only need contig-level
         sums should use predict_taxonomy_sums instead).
+
+        apply_prior=False returns PRIOR-FREE per-window log-probs
+        (likelihood only). Required for multi-window pooling: the flat
+        prior must enter a pooled call exactly once per evidence unit,
+        not once per window (I1). Single-window argmax callers keep the
+        default True.
         """
         n = len(seqs)
         logp: dict[str, list[np.ndarray]] = {t: []
@@ -820,9 +870,11 @@ class OmniPhylPredictor:
                         raw_ood = raw
                     p_ood[t].append(
                         raw_ood.softmax(1)[:, 0].cpu().numpy())
-                    # known-class logp: user-selected prior tau,
-                    # class 0 masked.
-                    if t in self.flat_lp:
+                    # known-class logp: user-selected prior tau for
+                    # single-window calls; PRIOR-FREE (likelihood) when
+                    # the caller is pooling windows (prior applies once
+                    # at the unit level, not M times).
+                    if apply_prior and t in self.flat_lp:
                         adj = raw + self.user_flat_tau \
                             * self.flat_lp[t].to(raw.device)
                     else:
@@ -882,15 +934,21 @@ class OmniPhylPredictor:
 
     def predict_taxonomy_sums(self, seqs: list[str],
                               batch_size: int = 256,
-                              virtual_joined: bool = False) -> dict:
+                              virtual_joined: bool = False,
+                              accumulate: str = "prob",
+                              apply_prior: bool = True,
+                              weight: str | None = None) -> dict:
         """Streaming rank-sum over seqs without materializing [N, C] logp.
 
-        Returns {"n": N, "logp": {t: float64 [C]}, "pood": {t: float}} —
-        the same accumulations annotate performs per contig. Use for
-        pooled calls over huge window sets where even one sub-batch of
-        the species head would exceed memory (C_species ~ 120k).
+        Returns {"n": N, "logp": {t: float64 [C]}, "pood": {t: float}}
+        plus "w": {t: float} weight totals when accumulate='logp'.
+        accumulate='prob' (legacy) sums exp(logp) per window — a mixture
+        model where one noisy window dominates; accumulate='logp' sums
+        (optionally entropy-)weighted log-probs — product-of-experts
+        evidence accumulation (P0.2). apply_prior=False yields
+        prior-free window likelihoods (prior once at the unit level).
         """
-        sums = {"n": len(seqs), "logp": {}, "pood": {}}
+        sums = {"n": len(seqs), "logp": {}, "pood": {}, "w": {}}
         i = 0
         for logits in self._batch_logits(seqs, batch_size, virtual_joined):
             bs = logits[next(iter(logits))].size(0)
@@ -899,17 +957,32 @@ class OmniPhylPredictor:
                 if t in self.flat_lp:
                     raw_ood = raw + self.train_flat_tau \
                         * self.flat_lp[t].to(raw.device)
+                else:
+                    raw_ood = raw
+                if apply_prior and t in self.flat_lp:
                     adj = raw + self.user_flat_tau \
                         * self.flat_lp[t].to(raw.device)
                 else:
-                    raw_ood = adj = raw
+                    adj = raw
                 adj = adj.clone()
                 adj[:, 0] = -1e9
-                # exp in float32 + float64 accumulate, identical to the
-                # per-contig path in annotate._flush_group
-                acc = np.exp(F.log_softmax(adj, 1).cpu().numpy()
-                             ).sum(0, dtype=np.float64)
-                sums["logp"][t] = sums["logp"].get(t, 0.0) + acc
+                lp_np = F.log_softmax(adj, 1).cpu().numpy()
+                if accumulate == "logp":
+                    # product-of-experts: (entropy-weighted) sum of
+                    # prior-free window log-likelihoods
+                    w = (entropy_window_weights(lp_np)
+                         if weight == "entropy"
+                         else np.ones(lp_np.shape[0]))
+                    sums["logp"][t] = (sums["logp"].get(t, 0.0) +
+                                       (lp_np * w[:, None]).sum(
+                                           0, dtype=np.float64))
+                    sums["w"][t] = (sums["w"].get(t, 0.0) +
+                                    float(w.sum()))
+                else:
+                    # exp in float32 + float64 accumulate, identical to
+                    # the per-contig path in annotate._flush_group
+                    acc = np.exp(lp_np).sum(0, dtype=np.float64)
+                    sums["logp"][t] = (sums["logp"].get(t, 0.0) + acc)
                 sums["pood"][t] = (sums["pood"].get(t, 0.0) +
                                    float(raw_ood.softmax(1)[:, 0]
                                          .sum().cpu()))
@@ -919,20 +992,28 @@ class OmniPhylPredictor:
     # ------------------------------------------------------------------
     def reconcile_logp(self, pooled_logp: dict[str, np.ndarray],
                        conf_tau: float = 0.5, anc_tau: float = 0.2,
-                       p_ood: dict[str, np.ndarray] | None = None
+                       p_ood: dict[str, np.ndarray] | None = None,
+                       anc_alpha: float = 1.0,
+                       hier_conf: bool = False
                        ) -> list[TaxonCall]:
         """Strict NCBI tree projection for pre-pooled log-probs.
 
         pooled_logp[r]: [B, C_r] numpy log-probs (e.g. the mean over a
         contig's windows). For each row b:
-          1. path-score every class at every rank (mean logp along its
-             NCBI ancestor chain);
+          1. path-score every class at every rank (own logp +
+             anc_alpha * mean ancestor logp along its NCBI chain);
           2. find the deepest rank r* whose argmax path score clears
              conf_tau AND whose weakest in-vocab ancestor prob clears
              anc_tau;
           3. emit shallower ranks by copying c*'s TRUE ancestor ids out
              of chains[r*] — independent per-rank argmaxes are never
              consulted, so emitted lineages are always tree-valid.
+
+        hier_conf=True replaces the exp(mean-logp) confidence with the
+        hierarchical marginal P(parent) * P(c | parent) (P0.3): for
+        sibling species inside one genus the ancestor terms are
+        identical, so the marginal is the calibrated confidence for
+        selective calling.
         """
         if self.chains is None:
             raise RuntimeError("checkpoint carries no NCBI parent map; "
@@ -944,12 +1025,45 @@ class OmniPhylPredictor:
         cand: dict[str, torch.Tensor] = {}
         conf: dict[str, torch.Tensor] = {}
         for t in self.cls_targets:
-            s = path_scores(lp, self.chains[t], self.cls_targets)
+            s = anc_path_scores(lp, self.chains[t], self.cls_targets,
+                                anc_alpha)
             s[:, 0] = -1e9  # class-0 mask id is not a real call
             scores[t] = s
             rs, rp = s.max(1)
             cand[t] = rp
             conf[t] = rs.exp()
+        if hier_conf:
+            # hierarchical marginal confidence: for each rank with a
+            # real parent rank, conf = P(parent class) * P(c | parent),
+            # i.e. softmax of the winning class over its sibling set
+            # times the parent rank's prob at that ancestor
+            for ri, t in enumerate(self.cls_targets):
+                if ri == 0:
+                    continue
+                par_t = self.cls_targets[ri - 1]
+                pcol = np.clip(self.chains[t][:, ri - 1], -1, None)
+                par_ids = torch.from_numpy(
+                    np.clip(pcol[cand[t].numpy()], 0, None))
+                p_par = lp[par_t].exp().gather(
+                    1, par_ids[:, None]).squeeze(1)
+                p_cond = torch.ones(n)
+                for g in np.unique(pcol[cand[t].numpy()]):
+                    if g <= 0:
+                        continue
+                    sel = (pcol[cand[t].numpy()] == g)
+                    if not sel.any():
+                        continue
+                    sib = np.nonzero(pcol == g)[0]
+                    ll = lp[t][sel][:, sib]
+                    pc = (ll - ll.logsumexp(
+                        1, keepdim=True)).exp()
+                    pos = {int(c): k for k, c in enumerate(sib)}
+                    rows = np.nonzero(sel)[0]
+                    ii = torch.tensor(
+                        [pos.get(int(cand[t][r]), 0) for r in rows])
+                    p_cond[sel] = pc.gather(
+                        1, ii[:, None]).squeeze(1)
+                conf[t] = p_par * p_cond
         # weakest in-vocab ancestor probability along each argmax chain
         min_anc: dict[str, torch.Tensor] = {}
         for ri, t in enumerate(self.cls_targets):
@@ -968,13 +1082,15 @@ class OmniPhylPredictor:
 
     def call(self, pooled_logp: dict[str, np.ndarray],
              conf_tau: float = 0.5, anc_tau: float = 0.2,
-             p_ood: dict[str, np.ndarray] | None = None
+             p_ood: dict[str, np.ndarray] | None = None,
+             anc_alpha: float = 1.0,
+             hier_conf: bool = False
              ) -> list[TaxonCall]:
         """Reconciled call when a parent map exists, else per-rank argmax
         fallback (deepest rank by raw softmax confidence)."""
         if self.chains is not None:
             return self.reconcile_logp(pooled_logp, conf_tau, anc_tau,
-                                       p_ood)
+                                       p_ood, anc_alpha, hier_conf)
         lp = {t: torch.from_numpy(pooled_logp[t])
               for t in self.cls_targets}
         cand = {t: lp[t].argmax(1) for t in self.cls_targets}

@@ -24,6 +24,11 @@ def _common_model_args(ap):
                     help="minimum path confidence to emit a rank call")
     ap.add_argument("--anc-tau", type=float, default=0.2,
                     help="minimum weakest-ancestor prob for a rank call")
+    ap.add_argument("--pool-weighting", choices=["uniform", "entropy"],
+                    default="uniform",
+                    help="multi-window pooled-call weighting: uniform "
+                         "mean logp, or entropy-weighted (1 - H/log C) "
+                         "to suppress near-uniform windows")
     ap.add_argument("--quiet", action="store_true")
 
 
@@ -271,6 +276,7 @@ def main(argv=None) -> int:
             boundary_threshold=args.boundary_threshold,
             domain_threshold=args.domain_threshold,
             conf_tau=args.conf_tau, anc_tau=args.anc_tau,
+            pool_weighting=args.pool_weighting,
             min_intron=args.min_intron, max_intron=args.max_intron,
             tracks_only=args.tracks_only,
             refiner_path=args.refiner, no_refiner=args.no_refiner,
@@ -284,6 +290,7 @@ def main(argv=None) -> int:
             batch_size=args.batch_size, device=args.device,
             flat_prior_tau=args.flat_prior_tau,
             conf_tau=args.conf_tau, anc_tau=args.anc_tau,
+            pool_weighting=args.pool_weighting,
             cluster_k=args.cluster_k,
             cluster_min_shared=args.cluster_min_shared,
             cluster_max_kmer_freq=args.cluster_max_kmer_freq,

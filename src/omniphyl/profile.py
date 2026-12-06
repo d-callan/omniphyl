@@ -35,7 +35,7 @@ import numpy as np
 
 from .encode import _AA_LUT, AA_LETTERS, BASE2DIGIT
 from .io import iter_paired_sequences, iter_sequences, revcomp
-from .model import OmniPhylPredictor
+from .model import OmniPhylPredictor, entropy_window_weights
 
 MAX_INPUT = 500          # model input budget (HASH_LEN bound)
 
@@ -989,14 +989,17 @@ def build_units(inputs, mode: str = "auto", reads2=None,
     return units, stats
 
 
-def _pool_chunk(pred: OmniPhylPredictor, slices, batch_size: int):
+def _pool_chunk(pred: OmniPhylPredictor, slices, batch_size: int,
+                pool_weighting: str = "uniform"):
     """Predict one slice chunk -> accumulate per-unit running sums.
 
     predict_sequences materializes every head output for every input
     row (the domains head alone is B x D floats), so holding one
     BatchPredictions across ALL windows OOMs at metagenome scale —
     observed SIGKILL on Kaggle. Only the pooled running sums are
-    retained on u["acc"]."""
+    retained on u["acc"]. Windows are prior-free (apply_prior=False):
+    pooled evidence is a product of experts on likelihoods, with the
+    flat prior entering once at the unit level (I1 fix)."""
     seqs_r, seqs_v = [], []
     rows_map = []                            # per slice: (u, rr, rv)
     for u, off, take in slices:
@@ -1011,10 +1014,12 @@ def _pool_chunk(pred: OmniPhylPredictor, slices, batch_size: int):
                 seqs_r.append(w)
         rows_map.append((u, rr, rv))
     bp_r = (pred.predict_sequences(
-        seqs_r, batch_size=batch_size, virtual_joined=False)
+        seqs_r, batch_size=batch_size, virtual_joined=False,
+        apply_prior=False)
         if seqs_r else None)
     bp_v = (pred.predict_sequences(
-        seqs_v, batch_size=batch_size, virtual_joined=True)
+        seqs_v, batch_size=batch_size, virtual_joined=True,
+        apply_prior=False)
         if seqs_v else None)
 
     def rows(name, rr, rv, dict_key=None):
@@ -1031,13 +1036,18 @@ def _pool_chunk(pred: OmniPhylPredictor, slices, batch_size: int):
 
     for u, rr, rv in rows_map:
         a = u.setdefault("acc", {
-            "n": 0, "logp": {}, "pod": {},
+            "n": 0, "logp": {}, "w": {}, "pod": {},
             "cf": 0.0, "af": None, "dom": None})
         n_win = len(rr) + len(rv)
         a["n"] += n_win
         for t in pred.cls_targets:
+            lpr = rows("logp", rr, rv, t)
+            w = (entropy_window_weights(lpr)
+                 if pool_weighting == "entropy"
+                 else np.ones(len(lpr)))
             a["logp"][t] = a["logp"].get(t, 0.0) + \
-                rows("logp", rr, rv, t).sum(0)
+                (lpr * w[:, None]).sum(0)
+            a["w"][t] = a["w"].get(t, 0.0) + float(w.sum())
             a["pod"][t] = a["pod"].get(t, 0.0) + \
                 float(rows("p_ood", rr, rv, t).sum())
         r = rows("coding_frac", rr, rv)
@@ -1056,7 +1066,8 @@ def _pool_chunk(pred: OmniPhylPredictor, slices, batch_size: int):
 def iter_unit_inferences(pred: OmniPhylPredictor, units: list,
                          batch_size: int = 256, pool_chunk: int = 0,
                          verbose: bool = True,
-                         progress_label: str = "profile"
+                         progress_label: str = "profile",
+                         pool_weighting: str = "uniform"
                          ) -> Iterator[UnitInference]:
     """Stream chunked predictions and yield each unit's pooled
     UnitInference as soon as its windows complete.
@@ -1089,18 +1100,25 @@ def iter_unit_inferences(pred: OmniPhylPredictor, units: list,
             if a is None or a["n"] < len(u["windows"]):
                 break                         # slices still pending
             a = u.pop("acc")                  # free [C_species] sums
-            nn = max(a["n"], 1)
-            # Arithmetic mean of log-probabilities is an unnormalized
-            # log-geometric-mean (mean(log p) <= log(mean p) by
-            # Jensen's); renormalize over the known classes (cols 1..)
-            # so multi-window units keep ~1 total probability mass.
+            # Arithmetic mean of (optionally entropy-weighted)
+            # log-probabilities is an unnormalized log-geometric-mean
+            # (mean(log p) <= log(mean p) by Jensen's); renormalize
+            # over the known classes (cols 1..) so multi-window units
+            # keep ~1 total probability mass.
             pooled = {}
             for t in pred.cls_targets:
-                v = (a["logp"][t] / nn).copy()
+                wt = max(a["w"].get(t, a["n"]), 1e-9)
+                v = (a["logp"][t] / wt).copy()
+                # flat prior enters ONCE per unit (user_flat_tau), not
+                # M times per window (I1); tau=0 = prior-balanced
+                lp0 = pred.flat_lp.get(t)
+                if lp0 is not None and pred.user_flat_tau:
+                    v = v + pred.user_flat_tau * lp0.numpy()
                 v[0] = -1e9
                 m = v.max()
                 v = v - (m + np.log(np.exp(v - m).sum()))
                 pooled[t] = v.reshape(1, -1)
+            nn = max(a["n"], 1)
             emit_idx += 1
             yield UnitInference(
                 unit_id=u["id"], members=list(u["members"]),
@@ -1125,7 +1143,7 @@ def iter_unit_inferences(pred: OmniPhylPredictor, units: list,
             off += take
             nw += take
             if nw >= pool_chunk:
-                _pool_chunk(pred, slices, batch_size)
+                _pool_chunk(pred, slices, batch_size, pool_weighting)
                 done_windows += nw
                 if verbose:
                     print(f"  {progress_label}: pooled "
@@ -1133,7 +1151,7 @@ def iter_unit_inferences(pred: OmniPhylPredictor, units: list,
                 slices, nw = [], 0
                 yield from _emit_ready()
     if slices:
-        _pool_chunk(pred, slices, batch_size)
+        _pool_chunk(pred, slices, batch_size, pool_weighting)
         done_windows += nw
     yield from _emit_ready()
 
@@ -1172,6 +1190,7 @@ def run_profile(model_path, inputs, out_prefix: Path,
                 batch_size: int = 256, device: str = "auto",
                 flat_prior_tau: float | None = None,
                 conf_tau: float = 0.5, anc_tau: float = 0.2,
+                pool_weighting: str = "uniform",
                 cluster_k: int = 21, cluster_min_shared: int = 2,
                 cluster_max_kmer_freq: float = 0.10,
                 cluster_max_reads: int = CLUSTER_MEMBER_CAP,
@@ -1212,7 +1231,8 @@ def run_profile(model_path, inputs, out_prefix: Path,
     total_reads = stats.retained_reads or 1
     total_bp = stats.retained_bp or 1
     for ui in iter_unit_inferences(pred, units, batch_size=batch_size,
-                                   verbose=verbose):
+                                   verbose=verbose,
+                                   pool_weighting=pool_weighting):
         call = pred.call(
             ui.pooled_logp, conf_tau=conf_tau, anc_tau=anc_tau,
             p_ood={t: np.array([ui.p_ood[t]])

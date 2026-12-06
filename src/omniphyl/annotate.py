@@ -22,7 +22,7 @@ from .encode import STOPS, STARTS, GCODE_STOPS, GCODE_STARTS
 from .io import (ContigEvidence, iter_sequences, load_lexicmap_evidence,
                  revcomp, write_gff3)
 from .model import (BatchPredictions, OmniPhylPredictor, RANKS,
-                    REPLICON_CLASSES)
+                    REPLICON_CLASSES, entropy_window_weights)
 
 REGION_NAMES = ("coding", "intron", "rna", "intergenic")
 FLAG_NAMES = ("start", "stop", "donor", "acceptor")
@@ -268,6 +268,7 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
                  boundary_threshold: float = 0.25,
                  domain_threshold: float = 0.5,
                  conf_tau: float = 0.5, anc_tau: float = 0.2,
+                 pool_weighting: str = "uniform",
                  min_intron: int = 35, max_intron: int = 5000,
                  ablate: str = "", tracks_only: bool = False,
                  refiner_path=None, no_refiner: bool = False,
@@ -323,12 +324,13 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
     g_meta: list[tuple] = []       # (contig_idx, a_w, win_len)
     g_seqs: list[str] = []
     g_cis: list[int] = []
-    # The taxonomy calls below only need log-mean-exp / mean over a
-    # contig's windows, i.e. SUMS over exp(logp) and p_ood -- so we
-    # accumulate O(n_class) sums per contig instead of the full
-    # n_windows x n_class matrix (~98 GB at Pf3D7's 236k x ~52k).
-    # Kept running under tracks_only too: cached res.pkl files feed
-    # the refiner's clade-conditioning vector, which needs taxon.
+    # The taxonomy calls below need a weighted MEAN of prior-free
+    # per-window log-probs (product-of-experts; the flat prior enters
+    # once per contig, not M times per window -- I1 fix) -- so we
+    # accumulate O(n_class) weighted logp sums per contig instead of
+    # the full n_windows x n_class matrix (~98 GB at Pf3D7's 236k x
+    # ~52k). Kept running under tracks_only too: cached res.pkl files
+    # feed the refiner's clade-conditioning vector, which needs taxon.
     tax_by_contig: dict[int, dict] = {}
     dom_by_contig: list[list] = [[] for _ in contigs]
     wmeta_by_contig: list[list] = [[] for _ in contigs]
@@ -348,24 +350,32 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
         for i0 in range(0, len(g_seqs), PRED_SUBBATCH):
             i1 = min(len(g_seqs), i0 + PRED_SUBBATCH)
             bp_i = pred.predict_sequences(g_seqs[i0:i1],
-                                          batch_size=batch_size)
+                                          batch_size=batch_size,
+                                          apply_prior=False)
             for ci in dict.fromkeys(m[0] for m in g_meta[i0:i1]):
                 wi = [i - i0 for i in range(i0, i1)
                       if g_meta[i][0] == ci]
                 d = tax_by_contig.setdefault(
-                    ci, {"logp": {}, "pood": {}, "n": 0})
+                    ci, {"logp": {}, "w": {}, "pood": {}, "n": 0})
                 d["n"] += len(wi)
                 for t in pred.cls_targets:
-                    # exp in float32 + f64 accumulation over window
-                    # slices: a full wi x C_r float64 exp would
-                    # transiently cost ~3.4 GB at species-rank class
-                    # counts per sub-batch
+                    # weighted logp sums (float64 accumulation) over
+                    # window slices: pooled evidence = product of
+                    # experts, optional entropy weighting suppresses
+                    # near-uniform windows (P0.2b); ~3.4 GB transient
+                    # cap per 2048-window block at species-rank class
+                    # counts
                     lp = bp_i.logp[t]
-                    acc = np.zeros(lp.shape[1], np.float64)
                     for j0 in range(0, len(wi), 2048):
-                        acc += np.exp(lp[wi[j0:j0 + 2048]]).sum(
-                            0, dtype=np.float64)
-                    d["logp"][t] = d["logp"].get(t, 0.0) + acc
+                        blk = lp[wi[j0:j0 + 2048]]
+                        w = (entropy_window_weights(blk)
+                             if pool_weighting == "entropy"
+                             else np.ones(blk.shape[0]))
+                        d["logp"][t] = (d["logp"].get(t, 0.0) +
+                                        (blk.astype(np.float64)
+                                         * w[:, None]).sum(0))
+                        d["w"][t] = (d["w"].get(t, 0.0) +
+                                     float(w.sum()))
                     d["pood"][t] = (d["pood"].get(t, 0.0) +
                                     bp_i.p_ood[t][wi].astype(
                                         np.float64).sum())
@@ -425,29 +435,40 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
 
     # ---------------- Step 4a: taxonomy calls -------------------------------
     def _pooled_call(tax, n):
-        # Pooled log-probs from accumulated sums: log-mean-exp(lp) =
-        # log(sum(exp(lp))/n) -- identical to the per-window
-        # log-mean-exp the old code computed, without materializing
-        # the n_windows x n_class matrix. p_ood is a plain mean.
+        # Pooled log-probs from accumulated weighted logp sums:
+        # mean_logp = sum(w * logp) / sum(w) -- product-of-experts
+        # evidence on PRIOR-FREE per-window likelihoods (the flat prior
+        # enters reconciliation once, not M times -- I1 fix).
+        # Renormalized over the known classes (cols 1..) so a pooled
+        # unit keeps ~1 total probability mass. p_ood is a plain mean.
         if not n:
             return None
-        # floor: classes with total prob 0 (e.g. masked class 0) get a
-        # large finite negative logp rather than -inf, which would
-        # propagate nan through downstream softmax/path-score ops
-        pooled = {t: np.log(np.clip(tax["logp"][t] / n, 1e-300, None)
-                            )[None].astype(np.float32)
-                  for t in pred.cls_targets}
+        pooled = {}
+        for t in pred.cls_targets:
+            w = max(tax["w"].get(t, n), 1e-9)
+            v = (tax["logp"][t] / w).copy()
+            # flat prior enters ONCE per contig (user_flat_tau), not
+            # M times per window (I1); tau=0 = prior-balanced
+            lp0 = pred.flat_lp.get(t)
+            if lp0 is not None and pred.user_flat_tau:
+                v = v + pred.user_flat_tau * lp0.numpy()
+            v[0] = -1e9
+            m = v.max()
+            v = v - (m + np.log(np.exp(v - m).sum()))
+            pooled[t] = v[None].astype(np.float32)
         pod = {t: (tax["pood"][t] / n)[None].astype(np.float32)
                for t in pred.cls_targets}
         calls = pred.call(pooled, conf_tau=conf_tau, anc_tau=anc_tau,
                           p_ood=pod)
         return calls[0]
 
-    gen_tax = {"logp": {}, "pood": {}}
+    gen_tax = {"logp": {}, "w": {}, "pood": {}}
     for d in tax_by_contig.values():
         for t in pred.cls_targets:
             gen_tax["logp"][t] = (gen_tax["logp"].get(t, 0.0) +
                                   d["logp"].get(t, 0.0))
+            gen_tax["w"][t] = (gen_tax["w"].get(t, 0.0) +
+                               d["w"].get(t, 0.0))
             gen_tax["pood"][t] = (gen_tax["pood"].get(t, 0.0) +
                                   d["pood"].get(t, 0.0))
     genome_call = _pooled_call(
