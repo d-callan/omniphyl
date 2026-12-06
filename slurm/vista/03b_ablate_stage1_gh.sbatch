@@ -41,7 +41,7 @@ ibrun -np "$SLURM_NNODES" bash -c '
       --epochs 8 --batch-size 1024 --lr 6e-4 --wd 1e-2 \
       --group-sample-temp 0.7 --seed 0 \
       --amp bf16 --num-workers 16 \
-      --resume-auto '"${FLAGS:-}"
+      --resume-auto ${FLAGS:-}'
 
 mkdir -p "$ART/ablations"
 cp "$OUT"/{best.pt,last.pt,vocab.json} \
