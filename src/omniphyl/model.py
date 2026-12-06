@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from .encode import (AA_DIM, AA_EXTRA_DIM, AA_EXTRA_V2_DIM, AA_FRAME_DIM,
                      DNA_STATS_DIM, HASH_BUCKETS, HASH_PAD, MS_KS,
+                     RSCU_DIM, SKETCH_DIM,
                      FeatureEncoder)
 
 RANKS = ["domain", "phylum", "class", "order", "family", "genus", "species"]
@@ -348,6 +349,31 @@ class TreeRankHead(nn.Module):
 # ------------------------------------------------------------- model ----
 
 
+class CosineClassifier(nn.Module):
+    """L2-normalized cosine-similarity classifier + learnable scale (A2).
+
+    Eliminates norm-imbalance collapse across ~80k long-tail species:
+    every class prototype lives on the unit hypersphere, so frequent
+    classes cannot dominate argmax via larger ||w_c||. Logits are
+    s * cos(z, w_c) with s initialized at init_scale and clamped
+    below max_scale."""
+
+    def __init__(self, in_dim: int, n_classes: int,
+                 init_scale: float = 24.0, max_scale: float = 64.0):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(n_classes, in_dim))
+        nn.init.normal_(self.weight, std=0.02)
+        self.log_scale = nn.Parameter(
+            torch.tensor(math.log(init_scale), dtype=torch.float32))
+        self.max_scale = max_scale
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        zn = F.normalize(z.float(), dim=-1)
+        wn = F.normalize(self.weight.float(), dim=-1)
+        scale = self.log_scale.exp().clamp(max=self.max_scale)
+        return (zn @ wn.t()) * scale
+
+
 class OmniPhyl(nn.Module):
     def __init__(self, n_classes: dict[str, int], width: int = 64,
                  cin: int = 1, backbone: str = "resnet", side: int = 128,
@@ -359,7 +385,8 @@ class OmniPhyl(nn.Module):
                  domain_k: int = 0, annot_ctx: bool = False,
                  head_bottleneck: int = 0, bottleneck_min_classes: int = 8192,
                  replicon_head: bool = False, dna_stats: bool = False,
-                 aa_extra_v2: bool = False):
+                 aa_extra_v2: bool = False,
+                 cosine_head: bool = False):
         super().__init__()
         self.annot_ctx = annot_ctx
         if backbone == "vit":
@@ -381,8 +408,25 @@ class OmniPhyl(nn.Module):
         self.aa_extra_v2 = aa_extra_v2
         self.aa_extra_dim = (AA_EXTRA_V2_DIM if aa_extra_v2
                              else AA_EXTRA_DIM)
-        aa_in = AA_DIM + (self.aa_extra_dim
+        # 'codon' aux (B3a): the 64-d RSCU vector is concatenated onto
+        # the aa branch input -- it is a member of self.aux for the
+        # encoder but contributes NO aux_dim to the fused latent.
+        self.codon_usage = "codon" in self.aux and "aa" in self.aux
+        aa_in = (AA_DIM + (self.aa_extra_dim
                           if self.aa_mode == "gated" else 0)
+                 + (RSCU_DIM if self.codon_usage else 0))
+        # 'sketch' aux (B2): fixed CountSketch -> small bottleneck ->
+        # zero-init gated residual. The 0.35 feature dropout emulates
+        # ~4% SNP divergence so exact-strain k-mers cannot be leaned
+        # on (anti-memorization). Zero learnable table: sketch_proj is
+        # only ~0.26M params vs the 8.4M-row EmbeddingBag it replaces.
+        sketch_on = "sketch" in self.aux
+        self.sketch_drop = nn.Dropout(0.35) if sketch_on else None
+        self.sketch_proj = (nn.Sequential(
+            nn.Linear(SKETCH_DIM, aux_dim), nn.LayerNorm(aux_dim),
+            nn.GELU()) if sketch_on else None)
+        self.sketch_gate = (nn.Parameter(torch.zeros(1))
+                            if sketch_on else None)
         if "aa" not in self.aux:
             self.aa_proj = None
         elif self.aa_mode == "bottleneck":
@@ -410,10 +454,22 @@ class OmniPhyl(nn.Module):
         # weight shapes are untouched. gated coding_head_dna stays on
         # the raw encoder latent like the aa branch.
         self.dna_stats = dna_stats
-        self.latent = (self.encoder.latent + aux_dim * len(self.aux)
+        # fused latent: one aux_dim slot per aux branch EXCEPT 'codon',
+        # which rides inside the aa branch input (see codon_usage).
+        self.latent = (self.encoder.latent
+                       + aux_dim * sum(1 for a in self.aux
+                                       if a != "codon")
                        + (DNA_STATS_DIM if dna_stats else 0))
         self.infer_tau = 0.0   # prior offset at inference (MAP if >0)
         self.drop = nn.Dropout(dropout)
+        self.cosine_head = cosine_head
+        # A2: residual taxonomy neck -- z_tax = z + f(LN(z)) feeds ONLY
+        # the taxonomy heads, so annotation/continuous heads cannot warp
+        # the species hypersphere geometry the cosine heads enforce.
+        self.tax_neck = (nn.Sequential(
+            nn.LayerNorm(self.latent), nn.Linear(self.latent, self.latent),
+            nn.SiLU()) if cosine_head else None)
+        self._z_tax = None   # set every forward; read by supcon loss
         keys = targets if targets is not None else list(n_classes.keys())
         if gated:              # coding_frac comes from z_dna, not z
             keys = [t for t in keys if t != "coding_frac"]
@@ -426,17 +482,22 @@ class OmniPhyl(nn.Module):
                 return TreeRankHead(self.latent, n_classes[t],
                                     tree["parent_of"][t],
                                     tree["log_prior"][t])
-            if (head_bottleneck
-                    and n_classes[t] > bottleneck_min_classes):
+            bottlenecked = (head_bottleneck
+                            and n_classes[t] > bottleneck_min_classes)
+            if bottlenecked:
                 # ToL species/genus heads: 120k+ classes x ~900 latent
                 # would cost ~100M params and 3.5x the backbone; a
-                # 256-d bottlenecked projection cuts that ~3.5x and
-                # lets training compute CE on labeled rows only
-                # (sel_mask in forward).
+                # bottlenecked projection cuts that ~3.5x and lets
+                # training compute CE on labeled rows only (sel_mask
+                # in forward).
+                last = (CosineClassifier(head_bottleneck, n_classes[t])
+                        if cosine_head
+                        else nn.Linear(head_bottleneck, n_classes[t]))
                 return nn.Sequential(
                     nn.Linear(self.latent, head_bottleneck, bias=False),
-                    nn.LayerNorm(head_bottleneck), nn.GELU(),
-                    nn.Linear(head_bottleneck, n_classes[t]))
+                    nn.LayerNorm(head_bottleneck), nn.GELU(), last)
+            if cosine_head:
+                return CosineClassifier(self.latent, n_classes[t])
             return nn.Linear(self.latent, n_classes[t])
 
         self.heads = nn.ModuleDict({t: _rank_head(t) for t in keys})
@@ -502,7 +563,9 @@ class OmniPhyl(nn.Module):
             if self.coding_head_dna is not None:
                 lcf = self.coding_head_dna(z_dna)
             if self.aa_proj is not None:
-                za = self.aa_proj(x["aa"])
+                xa = (torch.cat([x["aa"], x["codon"]], 1)
+                      if self.codon_usage else x["aa"])
+                za = self.aa_proj(xa)
                 if self.aa_gate is not None:
                     gi = torch.cat(
                         [z_dna, lcf.detach(),
@@ -521,17 +584,29 @@ class OmniPhyl(nn.Module):
                 if ds is None:
                     ds = z_dna.new_zeros(z_dna.size(0), DNA_STATS_DIM)
                 parts.append(ds)
+            if self.sketch_proj is not None:
+                sk = x.get("sketch")
+                if sk is None:
+                    sk = z_dna.new_zeros(z_dna.size(0), SKETCH_DIM)
+                parts.append(self.sketch_gate
+                             * self.sketch_proj(self.sketch_drop(sk)))
             z = self.drop(torch.cat(parts, 1))
         else:
             z = self.drop(self.encoder(x))
+        # z_tax feeds ONLY taxonomy heads: with tax_neck the species
+        # hypersphere is shaped by taxonomy gradients alone.
+        z_tax = (z + self.tax_neck(z) if self.tax_neck is not None
+                 else z)
+        self._z_tax = z_tax
         logits = {}
         prev_ext = None  # [B, C_prev] chained log-marginals, col 0 = log 1
         for t, h in self.heads.items():
+            zh = z_tax if t in RANKS else z
             if (sel_mask is not None and t in sel_mask
                     and not isinstance(h, TreeRankHead)):
-                logits[t] = h(z[sel_mask[t]])
+                logits[t] = h(zh[sel_mask[t]])
             elif isinstance(h, TreeRankHead):
-                logm = h.marginal_logp(z, prev_ext, self.infer_tau)
+                logm = h.marginal_logp(zh, prev_ext, self.infer_tau)
                 prev_ext = torch.cat(
                     [logm.new_zeros(logm.size(0), 1), logm], 1)
                 # col 0 (unknown class) gets a large negative so argmax
@@ -539,7 +614,7 @@ class OmniPhyl(nn.Module):
                 logits[t] = torch.cat(
                     [logm.new_full((logm.size(0), 1), -1e4), logm], 1)
             else:
-                logits[t] = h(z)
+                logits[t] = h(zh)
         if lcf is not None:
             logits["coding_frac"] = lcf
         if self.annot_ctx:

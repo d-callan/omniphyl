@@ -22,8 +22,14 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from eval_pilot import pool_argmax  # noqa: E402
-from omniphyl.model import (anc_path_scores,  # noqa: E402
+from omniphyl.encode import (SKETCH_DIM, SKETCH_KS,  # noqa: E402
+                             RSCU_DIM, codon_rscu_encode,
+                             rc_index_map, sketch_encode)
+from omniphyl.model import (CosineClassifier, OmniPhyl,  # noqa: E402
+                            anc_path_scores,
                             entropy_window_weights)
+from train_omniphyl import (build_param_groups,  # noqa: E402
+                            supcon_loss)
 
 RANKS_3 = ["domain", "genus", "species"]
 
@@ -121,3 +127,121 @@ def test_anc_path_scores_alpha_changes_winner():
     s5 = anc_path_scores(lp, chain, ["genus", "species"], anc_alpha=5.0)
     assert int(s0.argmax(1)) == 3              # own-rank argmax: sp3
     assert int(s5.argmax(1)) == 1              # ancestor evidence wins
+
+
+# ---------------------------------------------------------------------
+# Phase 1/2 arm component tests
+# ---------------------------------------------------------------------
+
+def _rand_seq(rng, n):
+    return "".join(rng.choice(list("ACGT"), n))
+
+
+def _revcomp(s):
+    return s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+
+def test_cosine_classifier_unit_norm_and_scale():
+    """Prototypes on the unit hypersphere; logits bounded by scale in
+    [-s, +s]; log_scale clamps at max_scale."""
+    torch.manual_seed(0)
+    cc = CosineClassifier(32, 10)
+    z = torch.randn(7, 32)
+    lg = cc(z)
+    assert lg.shape == (7, 10)
+    s = float(cc.log_scale.exp())
+    assert lg.abs().max() <= s + 1e-4
+    # force scale above max -> output must clamp
+    cc.log_scale.data.fill_(10.0)
+    lg2 = cc(z)
+    assert lg2.abs().max() <= cc.max_scale + 1e-4
+
+
+def test_build_param_groups_no_decay_heads():
+    """Heads/norms/biases/1-D params get wd=0; only trunk weight
+    matrices decay."""
+    m = OmniPhyl({"domain": 5, "coding_frac": 1}, width=8, cin=1,
+                 backbone="resnet", side=8,
+                 targets=["domain", "coding_frac"])
+    groups = build_param_groups(m, 1e-3)
+    assert len(groups) == 2
+    dec = {id(p) for g in groups if g["weight_decay"] > 0
+           for p in g["params"]}
+    nodec = {id(p) for g in groups if g["weight_decay"] == 0
+             for p in g["params"]}
+    assert dec.isdisjoint(nodec)
+    named = dict(m.named_parameters())
+    # the domain head weight lives in heads.* -> no-decay
+    assert id(named["heads.domain.weight"]) in nodec
+    # a trunk conv weight decays
+    conv = next(n for n, p in m.named_parameters()
+                if n.startswith("encoder.") and p.ndim >= 2)
+    assert id(named[conv]) in dec
+
+
+def test_supcon_loss_pulls_positives():
+    """Same-species positives get pulled: loss smaller when same-species
+    rows are already similar than when they're opposite."""
+    sp = torch.tensor([1, 1, 2, 2])
+    gn = torch.tensor([10, 10, 10, 10])        # congeneric negatives
+    z_close = torch.tensor([[1., 0.], [0.95, 0.05],
+                            [-1., 0.], [-0.95, -0.05]])
+    z_far = torch.tensor([[1., 0.], [-1., 0.],
+                          [0., 1.], [0., -1.]])
+    l_close = supcon_loss(z_close, sp, gn)
+    l_far = supcon_loss(z_far, sp, gn)
+    assert float(l_close) < float(l_far)
+    # all-unknown species -> no positives -> exactly zero loss
+    sp_none = torch.zeros(4, dtype=torch.long)
+    assert float(supcon_loss(z_close, sp_none, gn)) == 0.0
+    # congeneric negatives (same genus) must harden the loss vs the
+    # same geometry with unrelated genera
+    gn_sep = torch.tensor([10, 10, 20, 20])
+    assert float(supcon_loss(z_close, sp, gn)) >= \
+        float(supcon_loss(z_close, sp, gn_sep)) - 1e-6
+
+
+def test_sketch_encode_rc_invariance():
+    """Canonical sketch is strand-invariant (rc_index_map) and uses no
+    learnable lookup table -- pure deterministic projection."""
+    rng = np.random.default_rng(3)
+    canons = {k: rc_index_map(k) for k in SKETCH_KS}
+    s = _rand_seq(rng, 400)
+    a = sketch_encode(s, canons)
+    b = sketch_encode(_revcomp(s), canons)
+    np.testing.assert_allclose(a, b, atol=1e-5)
+    assert a.shape == (SKETCH_DIM,)
+    assert abs(float(np.linalg.norm(a)) - 1.0) < 1e-5
+
+
+def test_codon_rscu_shape_and_norm():
+    rng = np.random.default_rng(4)
+    v = codon_rscu_encode(_rand_seq(rng, 600))
+    assert v.shape == (RSCU_DIM,)
+    assert abs(float(v.sum()) - 1.0) < 1e-5
+    assert float(v.min()) >= 0.0
+
+
+def test_cosine_head_model_forward_z_tax():
+    """--cosine-head model: taxonomy heads consume z_tax != z; sketch
+    gate starts at zero so an unbatched sketch cannot perturb logits
+    at init."""
+    m = OmniPhyl({"domain": 4, "species": 50, "coding_frac": 1,
+                  "boundary": 1, "offset": 1},
+                 width=8, cin=1, backbone="resnet", side=8,
+                 targets=["domain", "species", "coding_frac",
+                          "boundary", "offset"],
+                 aux={"sketch", "aa", "codon"}, aa_mode="gated",
+                 cosine_head=True)
+    m.eval()
+    from omniphyl.encode import AA_DIM, AA_EXTRA_DIM
+    x = {"x": torch.randn(2, 1, 32, 32),
+         "sketch": torch.randn(2, SKETCH_DIM),
+         "aa": torch.randn(2, AA_DIM + AA_EXTRA_DIM),
+         "codon": torch.randn(2, RSCU_DIM)}
+    with torch.no_grad():
+        z, lg = m(x)
+    assert m._z_tax is not None
+    assert lg["species"].shape == (2, 50)
+    # zero-init sketch gate: sketch cannot affect init logits
+    assert float(m.sketch_gate.abs().sum()) == 0.0

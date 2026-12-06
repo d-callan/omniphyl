@@ -402,7 +402,9 @@ def main():
                      replicon_head=bool(
                          train_args.get("replicon_head")),
                      dna_stats=bool(train_args.get("dna_stats")),
-                     aa_extra_v2=bool(train_args.get("aa_extra_v2")))
+                     aa_extra_v2=bool(train_args.get("aa_extra_v2")),
+                     cosine_head=bool(
+                         train_args.get("cosine_head")))
     model.load_state_dict(ckpt["model"])
     # The tree head is trained so softmax(logits + tau*log nu) = P(y);
     # evaluating at that same tau restores the posterior the model was

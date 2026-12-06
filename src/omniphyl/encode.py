@@ -310,6 +310,88 @@ def hash_encode(seq: str, canon: np.ndarray) -> np.ndarray:
     return out
 
 
+# --- B2: zero-table CountSketch of canonical high-k oligomers ---------
+SKETCH_DIM = 2048        # fixed sketch width (compressed 8,9-mer spectrum)
+SKETCH_KS = (8, 9)       # k=8 has 32,896 / k=9 has 131,072 canonical mers
+# Two universal multiplicative hash constants: h1 selects the bucket,
+# h2's top bit selects the sign (CountSketch / Weinberger hashing).
+_SKETCH_H1 = np.uint64(0x9E3779B97F4A7C15)
+_SKETCH_H2 = np.uint64(0xC2B2AE3D27D4EB4F)
+
+
+def sketch_encode(seq: str, canons: dict[int, np.ndarray]) -> np.ndarray:
+    """sequence -> signed CountSketch [SKETCH_DIM] float32 (B2 branch).
+
+    Canonical k=8,9 k-mers are projected by two universal multiplicative
+    hashes: h1 -> bucket, h2's top bit -> +/-1 sign. There is ZERO
+    learnable lookup table -- the sketch is a compressed
+    inner-product-preserving 8,9-mer spectrum (E[phi(x).phi(x')] =
+    spectrum kernel), so it cannot barcode individual assemblies the
+    way the 65,536-row EmbeddingBag did in pilot 'hash'.
+    Signed log-normalization + L2-norm keep it bounded for the gated
+    residual branch.
+    """
+    codes = BASE2DIGIT[np.frombuffer(seq.encode("ascii", "replace"),
+                                     dtype=np.uint8)]
+    v = np.zeros(SKETCH_DIM, dtype=np.float64)
+    for kk in SKETCH_KS:
+        if len(codes) < kk:
+            continue
+        canon = canons[kk]
+        win = np.lib.stride_tricks.sliding_window_view(codes, kk)
+        ok = (win >= 0).all(axis=1)
+        if not ok.any():
+            continue
+        w = win[ok]
+        kidx = (w * (4 ** np.arange(kk - 1, -1, -1,
+                                    dtype=np.int64))).sum(1)
+        c = canon[kidx].astype(np.uint64)
+        bins = (c * _SKETCH_H1) % np.uint64(SKETCH_DIM)
+        sgn = np.where((c * _SKETCH_H2) >> np.uint64(63),
+                       1.0, -1.0)
+        np.add.at(v, bins, sgn)
+    v = np.sign(v) * np.log1p(np.abs(v))
+    n = np.linalg.norm(v)
+    return (v / n if n > 0 else v).astype(np.float32)
+
+
+# --- B3a: synonymous codon-usage bias (RSCU) ---------------------------
+RSCU_DIM = 64          # one slot per codon
+
+
+def codon_rscu_encode(seq: str) -> np.ndarray:
+    """sequence -> frame-weighted codon-frequency vector [64] float32
+    (B3a 'codon' branch).
+
+    Relative synonymous codon usage is a genome-wide translation-
+    machinery signature conserved across all core/accessory loci --
+    among the strongest underexploited sister-species discriminators
+    (the aa branch deliberately collapses synonymous 3rd-position
+    drift). Codons are counted on all 6 frames; each frame is weighted
+    by its stop-free fraction so non-coding windows contribute mostly
+    frame-noise-free signal.
+    """
+    codes = BASE2DIGIT[np.frombuffer(seq.encode("ascii", "replace"),
+                                     dtype=np.uint8)]
+    stop = _AA_LUT == (AA_ALPHA - 1)          # [64] bool per codon id
+    v = np.zeros(RSCU_DIM, dtype=np.float64)
+    for c in (codes, 3 - codes[::-1]):
+        for off in range(3):
+            n = (len(c) - off) // 3 * 3
+            if n <= 0:
+                continue
+            trip = c[off:off + n].reshape(-1, 3)
+            ok = (trip >= 0).all(axis=1)
+            cid = (trip[ok, 0] * 16 + trip[ok, 1] * 4
+                   + trip[ok, 2])
+            if len(cid) == 0:
+                continue
+            w = 1.0 - float(stop[cid].mean())
+            np.add.at(v, cid, w)
+    s = v.sum()
+    return (v / s if s > 0 else v).astype(np.float32)
+
+
 def aa_encode(seq: str, extra: bool = False,
               v2: bool = False) -> np.ndarray:
     """sequence -> 6-frame AA 3-mer spectrum [AA_DIM] float32 (A3 branch).
@@ -605,6 +687,8 @@ class FeatureEncoder:
             self.ms_luts = self.ms_canons = None
         self.hash_canon = (rc_index_map(HASH_K) if "hash" in self.aux
                            else None)
+        self.sketch_canons = ({kk: rc_index_map(kk) for kk in SKETCH_KS}
+                              if "sketch" in self.aux else None)
 
     def encode_one(self, seq: str,
                    virtual_joined: bool = False) -> dict:
@@ -629,6 +713,10 @@ class FeatureEncoder:
         if "aa" in self.aux:
             out["aa"] = aa_encode(seq, extra=(self.aa_mode == "gated"),
                                   v2=self.aa_extra_v2)
+        if "sketch" in self.aux:
+            out["sketch"] = sketch_encode(seq, self.sketch_canons)
+        if "codon" in self.aux:
+            out["codon"] = codon_rscu_encode(seq)
         if self.struct_head:
             out["aa_frame"] = aa_frame_encode(seq)
         if self.dna_stats:

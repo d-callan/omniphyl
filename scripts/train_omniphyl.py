@@ -46,7 +46,8 @@ from omniphyl.encode import (  # noqa: E402
     AA_LETTERS, AA_ALPHA, AA_DIM, AA_EXTRA_DIM, AA_FRAME_DIM, _AA_LUT,
     build_cell_lut, rc_index_map,
     fcgr_encode, fcgr_encode_ms, hash_encode, aa_encode,
-    aa_frame_encode, seq_encode, dna_stats_encode)
+    aa_frame_encode, seq_encode, dna_stats_encode,
+    sketch_encode, codon_rscu_encode, SKETCH_KS)
 from omniphyl.model import (  # noqa: E402
     RANKS, CODING_TARGETS, CONT_TARGETS, REPLICON_CLASSES,
     Block, ResNetEncoder, SeqEncoder, ViTEncoder,
@@ -147,6 +148,116 @@ class GroupTempSampler(Sampler):
         return self.n
 
 
+class PairedSpeciesBatchSampler(Sampler):
+    """Batch sampler: every batch holds `pairs` windows each from
+    batch_size//pairs species (B1 supervised-contrastive positives).
+
+    Species are drawn with replacement in proportion to a per-species
+    weight (the summed per-window sampler weights -- group/species
+    temperature rebalancing composes unchanged); members are drawn
+    uniformly WITHOUT replacement inside a species when enough windows
+    exist (distinct loci), else with replacement. Per-(epoch,rank)
+    seeded exactly like GroupTempSampler.
+    """
+    def __init__(self, idx_of_species: dict[int, list],
+                 weights: torch.Tensor, batch_size: int, pairs: int = 2,
+                 num_replicas: int = 1, rank: int = 0, seed: int = 0):
+        self.bins = {int(sp): list(ix)
+                     for sp, ix in idx_of_species.items()
+                     if sp > 0 and ix}
+        self.species = sorted(self.bins)
+        self.sp_w = torch.tensor(
+            [float(weights[np.asarray(self.bins[s])].sum())
+             for s in self.species], dtype=torch.double)
+        self.batch_size = batch_size
+        self.pairs = pairs
+        self.rank, self.seed = rank, seed
+        self.epoch = 0
+        n_windows = (len(weights) // num_replicas
+                     if num_replicas > 1 else len(weights))
+        self.n_batches = max(n_windows // batch_size, 1)
+
+    def set_epoch(self, e):
+        self.epoch = e
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(
+            self.seed + self.epoch * 131 + self.rank * 7919)
+        rng = np.random.default_rng(self.seed + self.epoch * 977
+                                    + self.rank)
+        n_draw = self.n_batches * self.batch_size // self.pairs
+        draws = torch.multinomial(self.sp_w, n_draw,
+                                  replacement=True,
+                                  generator=g).tolist()
+        i = 0
+        for _ in range(self.n_batches):
+            batch = []
+            for _ in range(self.batch_size // self.pairs):
+                bins = self.bins[self.species[draws[i]]]
+                i += 1
+                take = rng.choice(bins, self.pairs,
+                                  replace=len(bins) < self.pairs)
+                batch.extend(int(x) for x in take)
+            yield batch
+
+    def __len__(self):
+        return self.n_batches
+
+
+def build_param_groups(model: nn.Module, wd: float):
+    """Decoupled AdamW groups (A1): classification heads, norms, biases
+    and 1-D params get weight_decay=0 so rare-class prototypes and
+    gains are never shrunk toward zero between batches that lack the
+    class; only trunk conv/linear weight matrices (ndim>=2) keep wd."""
+    decay, no_decay = [], []
+    m = model.module if hasattr(model, "module") else model
+    for name, p in m.named_parameters():
+        if (p.ndim < 2 or name.startswith("heads.")
+                or name.startswith("tax_neck.")
+                or ".norm" in name or name.endswith(".bias")):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    return [{"params": decay, "weight_decay": wd},
+            {"params": no_decay, "weight_decay": 0.0}]
+
+
+def supcon_loss(z: torch.Tensor, species: torch.Tensor,
+                genus: torch.Tensor, temp: float = 0.07) -> torch.Tensor:
+    """Hard-negative supervised contrastive loss (B1).
+
+    Positives are other rows with the same species id; all other rows
+    are negatives with 2x weight on congeneric negatives (same genus,
+    different species) -- the pairs the encoder must learn to split.
+    Rows with unknown labels contribute neither positives nor
+    negatives."""
+    zn = F.normalize(z, dim=1)
+    sim = zn @ zn.t() / temp
+    sp = species[:, None] == species[None, :]
+    gn = genus[:, None] == genus[None, :]
+    diag = torch.eye(len(zn), dtype=torch.bool, device=zn.device)
+    known = (species[:, None] > 0) & (species[None, :] > 0) & ~diag
+    pos = sp & known
+    # congeneric negatives (same genus, different species) get 2x
+    # weight inside the softmax denominator -- the pairs the encoder
+    # must learn to split are made twice as hard to be near.
+    wneg = torch.where(gn & ~sp, 2.0, 1.0)
+    sim = sim.masked_fill(~known, -1e9)
+    lse = (wneg * sim.exp()).sum(1, keepdim=True).log()
+    logp = sim - lse
+    numer = (logp * pos).sum(1)
+    npos = pos.sum(1)
+    if not (npos > 0).any():
+        return zn.sum() * 0.0
+    return -(numer / npos.clamp(min=1))[npos > 0].mean()
+
+
+# A3a rank-graduated taxonomy loss weights (domain..species): species
+# takes ~33% of taxonomy gradient instead of ~14% uniform.
+RANK_LOSS_W = {r: w for r, w in zip(
+    RANKS, (0.4, 0.6, 0.8, 1.0, 1.3, 2.0, 3.0))}
+
+
 class FragmentDataset(Dataset):
     """Line-offset-indexed FASTA -> (FCGR tensor, per-target label ids)."""
 
@@ -171,7 +282,8 @@ class FragmentDataset(Dataset):
                  packed: Path | None = None,
                  dna_stats: bool = False,
                  aa_extra_v2: bool = False,
-                 replicon: dict | None = None):
+                 replicon: dict | None = None,
+                 sketch_canons: dict | None = None):
         self.fasta = Path(fasta) if fasta else None
         self.k = k
         self.lut = lut
@@ -181,8 +293,9 @@ class FragmentDataset(Dataset):
         self.seq_len = seq_len
         self.ms_luts = ms_luts      # set -> multi-scale RC-canonical FCGR
         self.ms_canons = ms_canons
-        self.aux = aux or set()   # {"hash","aa"} extra input branches (A3)
+        self.aux = aux or set()   # {"hash","aa","sketch","codon"} aux branches
         self.hash_canon = hash_canon
+        self.sketch_canons = sketch_canons
         self.jitter = jitter      # eval-only SNP rate; train keeps 0
         self.aa_extra = aa_extra  # gated aa mode: append frame/stop feats
         self.var_len_prob = var_len_prob   # E2: stochastic crop prob
@@ -398,6 +511,11 @@ class FragmentDataset(Dataset):
             if "aa" in self.aux:
                 x["aa"] = torch.from_numpy(
                     aa_encode(s, self.aa_extra, v2=self.aa_extra_v2))
+            if "sketch" in self.aux:
+                x["sketch"] = torch.from_numpy(
+                    sketch_encode(s, self.sketch_canons))
+            if "codon" in self.aux:
+                x["codon"] = torch.from_numpy(codon_rscu_encode(s))
         if self.aa_frame:
             if not isinstance(x, dict):
                 x = {"x": x}
@@ -798,6 +916,34 @@ def main():
                     help="widen the gated aa frame-summary tail from "
                          "18 to 30 dims (TGA-only ORF frac + AGA/AGG "
                          "density per frame; ciliate/mito code signal)")
+    ap.add_argument("--codon-usage", action="store_true",
+                    help="enable the 'codon' aux branch (B3a): 64-d "
+                         "frame-weighted RSCU vector appended to the "
+                         "gated aa branch; requires --aux ...aa")
+    ap.add_argument("--warmup-epochs", type=float, default=0.0,
+                    help="linear LR warmup epochs before cosine decay "
+                         "(A1); stepped per optimizer step")
+    ap.add_argument("--decoupled-wd", action="store_true",
+                    help="A1: weight_decay=0 on heads/norms/biases; "
+                         "trunk conv/linear weights keep --wd")
+    ap.add_argument("--cosine-head", action="store_true",
+                    help="A2: L2-normalized cosine-prototype taxonomy "
+                         "heads + residual tax_neck")
+    ap.add_argument("--rank-loss-weights", action="store_true",
+                    help="A3a: rank-graduated taxonomy loss weights "
+                         "[0.4..3.0]; annotation share capped at 0.20")
+    ap.add_argument("--sibling-species-head", action="store_true",
+                    help="A3b: exact within-true-genus sibling CE on "
+                         "the species head (congener margin loss)")
+    ap.add_argument("--pairs-per-species", type=int, default=0,
+                    help="B1: >0 enables PairedSpeciesBatchSampler "
+                         "(N windows/species per batch for supcon)")
+    ap.add_argument("--supcon-weight", type=float, default=0.0,
+                    help="B1: hard-negative supervised-contrastive "
+                         "weight on z_tax (0 = off)")
+    ap.add_argument("--species-sample-temp", type=float, default=0.0,
+                    help="D1: per-species window-count rebalance "
+                         "composed with --group-sample-temp (0 = off)")
     ap.add_argument("--amp", choices=["none", "fp16", "bf16", "auto"],
                     default="auto",
                     help="mixed precision: auto = bf16 on capability "
@@ -991,8 +1137,16 @@ def main():
     ms_maps = ({k: build_cell_lut(k) for k in MS_KS},
                {k: rc_index_map(k) for k in MS_KS}) \
         if args.backbone == "msfcgr" else (None, None)
+    # --codon-usage is implemented as the 'codon' aux branch so the
+    # checkpoint's aux string alone records the feature (FeatureEncoder
+    # at inference keys off aux); it feeds the aa branch, not its own
+    # latent slot.
+    if args.codon_usage and "codon" not in args.aux.split(","):
+        args.aux = (args.aux + ",codon").strip(",")
     aux = {a for a in args.aux.split(",") if a}
     hash_canon = rc_index_map(HASH_K) if "hash" in aux else None
+    sketch_canons = ({kk: rc_index_map(kk) for kk in SKETCH_KS}
+                     if "sketch" in aux else None)
     aa_extra = args.aa_mode == "gated"
     train_ds = FragmentDataset(args.fragments, encode_labels(train_meta),
                                args.k, lut,
@@ -1011,7 +1165,8 @@ def main():
                                packed=args.packed,
                                dna_stats=args.dna_stats,
                                aa_extra_v2=args.aa_extra_v2,
-                               replicon=rep_train)
+                               replicon=rep_train,
+                               sketch_canons=sketch_canons)
     val_ds = FragmentDataset(args.fragments, encode_labels(val_meta),
                              args.k, lut, pos=args.pos_channels,
                              targets=cls_targets, cont=cont_val,
@@ -1025,15 +1180,43 @@ def main():
                              packed=args.packed,
                              dna_stats=args.dna_stats,
                              aa_extra_v2=args.aa_extra_v2,
-                             replicon=rep_val)
+                             replicon=rep_val,
+                             sketch_canons=sketch_canons)
     pin = cuda_ok
-    if args.group_sample_temp != 1.0:
+    w = None
+    if args.group_sample_temp != 1.0 or args.species_sample_temp > 0 \
+            or args.pairs_per_species > 0:
         gfreq = Counter(m.get("group", "?")
                         for m in train_meta.values())
-        ex = 1.0 / args.group_sample_temp - 1.0
+        ex = (1.0 / args.group_sample_temp - 1.0
+              if args.group_sample_temp != 1.0 else 0.0)
         w = torch.tensor(
             [gfreq[train_meta[fid].get("group", "?")] ** ex
              for fid in train_ds.ids], dtype=torch.double)
+        if args.species_sample_temp > 0:
+            spfreq = Counter(train_meta[fid].get("species", "?")
+                             for fid in train_ds.ids)
+            ex_s = 1.0 / args.species_sample_temp - 1.0
+            w = w * torch.tensor(
+                [spfreq[train_meta[fid].get("species", "?")] ** ex_s
+                 for fid in train_ds.ids], dtype=torch.double)
+    pair_sampler = None
+    if args.pairs_per_species > 0:
+        # bins of dataset indices per encoded species label; windows
+        # with unknown species never form positives
+        enc_lab = train_ds._lab[:, cls_targets.index("species")] \
+            if hasattr(train_ds, "_lab") else None
+        bins: dict[int, list] = {}
+        if enc_lab is not None:
+            for i, sp in enumerate(enc_lab.tolist()):
+                if sp > 0:
+                    bins.setdefault(int(sp), []).append(i)
+        pair_sampler = PairedSpeciesBatchSampler(
+            bins, w if w is not None else torch.ones(
+                len(train_ds), dtype=torch.double),
+            args.batch_size, pairs=args.pairs_per_species,
+            num_replicas=world, rank=rank, seed=args.seed)
+    if w is not None:
         train_sampler = GroupTempSampler(w, world, rank, args.seed)
     else:
         train_sampler = (DistributedSampler(
@@ -1059,12 +1242,19 @@ def main():
     gc.freeze()
     _mem_report("init")
 
-    train_ld = DataLoader(train_ds, args.batch_size,
-                          shuffle=train_sampler is None,
-                          sampler=train_sampler,
-                          num_workers=args.num_workers, drop_last=True,
-                          pin_memory=pin,
-                          persistent_workers=args.num_workers > 0)
+    if pair_sampler is not None:
+        train_ld = DataLoader(train_ds, batch_sampler=pair_sampler,
+                              num_workers=args.num_workers,
+                              pin_memory=pin,
+                              persistent_workers=args.num_workers > 0)
+    else:
+        train_ld = DataLoader(train_ds, args.batch_size,
+                              shuffle=train_sampler is None,
+                              sampler=train_sampler,
+                              num_workers=args.num_workers,
+                              drop_last=True,
+                              pin_memory=pin,
+                              persistent_workers=args.num_workers > 0)
     val_ld = DataLoader(val_ds, args.batch_size, shuffle=False,
                         sampler=val_sampler,
                         num_workers=args.num_workers, pin_memory=pin,
@@ -1087,12 +1277,24 @@ def main():
                      bottleneck_min_classes=args.bottleneck_min_classes,
                      replicon_head=args.replicon_head,
                      dna_stats=args.dna_stats,
-                     aa_extra_v2=args.aa_extra_v2).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr,
-                            weight_decay=args.wd)
+                     aa_extra_v2=args.aa_extra_v2,
+                     cosine_head=args.cosine_head).to(device)
+    opt = (torch.optim.AdamW(build_param_groups(model, args.wd),
+                             lr=args.lr)
+           if args.decoupled_wd
+           else torch.optim.AdamW(model.parameters(), lr=args.lr,
+                                  weight_decay=args.wd))
     steps = len(train_ld) * args.epochs
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, lambda s: 0.5 * (1 + math.cos(math.pi * s / steps)))
+    warm = int(args.warmup_epochs * len(train_ld))
+    if warm > 0:
+        # LinearLR(0.05 -> 1.0 over warmup) multiplied by the existing
+        # cosine schedule; one scheduler stepped per optimizer step.
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda s: min(1.0, 0.05 + 0.95 * s / warm)
+            * 0.5 * (1 + math.cos(math.pi * s / steps)))
+    else:
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda s: 0.5 * (1 + math.cos(math.pi * s / steps)))
     # selective-CE heads: flat heads above the bottleneck threshold
     # compute logits on labeled rows only (sel_mask in forward)
     sel_heads = ({t for t in cls_targets
@@ -1140,6 +1342,33 @@ def main():
                      or ck.get("val_mean_acc") or 0.0)
         log(f"resumed {resume_path} at epoch {start_ep} "
             f"(best {best:.3f})")
+
+    # A3b: within-true-genus sibling CE support. sib_ids maps genus
+    # class id -> LongTensor of congener species ids; sib_pos maps
+    # species class id -> its position inside that tensor. Built once
+    # from the checkpoint's parent_of map.
+    sib_ids_dev: dict = {}
+    sib_pos = None
+    sp_parent_dev = None
+    if args.sibling_species_head and "species" in cls_targets:
+        po_sp = tree["parent_of"]["species"].tolist()
+        nsp = n_classes["species"]
+        sib_groups: dict[int, list] = {}
+        for c, g in enumerate(po_sp):
+            if g > 0:
+                sib_groups.setdefault(g, []).append(c)
+        sib_ids_dev = {g: torch.tensor(v, dtype=torch.long,
+                                       device=device)
+                       for g, v in sib_groups.items() if len(v) >= 2}
+        sib_pos = torch.full((nsp,), -1, dtype=torch.long)
+        for g, v in sib_ids_dev.items():
+            for j, c in enumerate(v.tolist()):
+                sib_pos[c] = j
+        sib_pos = sib_pos.to(device)
+        sp_parent_dev = torch.tensor(po_sp, dtype=torch.long,
+                                     device=device)
+        log(f"sibling-species head: {len(sib_ids_dev)} genera with "
+            f">=2 congeners")
 
     # Device-resident tensors reused across all batches — hoisting them
     # out of the loop avoids a host->device transfer (and implicit sync)
@@ -1193,6 +1422,7 @@ def main():
                 # separately so they can be scaled by --annot-weight
                 # without diluting the taxonomy/cont group
                 annot_terms: list = []
+                term_w: list = []
                 if args.head == "tree":
                     # sibling-conditional NLL with prior offset; the
                     # conditional softmax is the training target while
@@ -1210,6 +1440,7 @@ def main():
                                   - args.label_smoothing
                                   * clp[t][m].mean(1))
                         terms.append(ce.mean())
+                        term_w.append(RANK_LOSS_W.get(t, 1.0))
                 else:
                     # flat-prior logit adjustment applies at train AND
                     # eval: the model's raw outputs are prior-negated
@@ -1237,6 +1468,29 @@ def main():
                             terms.append(F.cross_entropy(
                                 logits[t], y[:, i], ignore_index=0,
                                 label_smoothing=args.label_smoothing))
+                        term_w.append(RANK_LOSS_W.get(t, 1.0))
+                    # A3b: congener-margin CE -- softmax restricted to
+                    # the true genus's sibling species, forcing the
+                    # head to separate same-genus sisters explicitly.
+                    if (train and sib_ids_dev
+                            and "species" in logits):
+                        si = cls_targets.index("species")
+                        ys = (y[y[:, si] != 0, si]
+                              if sel_mask and "species" in sel_mask
+                              else y[:, si])
+                        gp = sp_parent_dev[ys.clamp(min=0)]
+                        for g in gp.unique().tolist():
+                            ids = sib_ids_dev.get(int(g))
+                            if ids is None:
+                                continue
+                            rows = (ys > 0) & (gp == g)
+                            if not rows.any():
+                                continue
+                            sub = logits["species"][rows][:, ids]
+                            terms.append(F.cross_entropy(
+                                sub, sib_pos[ys[rows]],
+                                ignore_index=-1))
+                            term_w.append(1.0)
                 fm = yc[:, 0] >= 0          # coding_frac label present
                 btgt = ((yc[:, 0] > 0) & (yc[:, 0] < 1)).float()
                 if fm.any():
@@ -1244,10 +1498,38 @@ def main():
                         logits["coding_frac"][:, 0][fm], yc[fm, 0]))
                     terms.append(F.binary_cross_entropy_with_logits(
                         logits["boundary"][:, 0][fm], btgt[fm]))
+                    term_w.extend((1.0, 1.0))
                 om = yc[:, 1] >= 0          # boundary_offset label present
                 if om.any():
                     terms.append(F.mse_loss(torch.sigmoid(
                         logits["offset"][:, 0][om]), yc[om, 1]))
+                    term_w.append(1.0)
+                # B1: same-species pull / congeneric push on z_tax
+                # (all_gathered across DDP ranks; local rows keep grads)
+                if train and args.supcon_weight > 0:
+                    zn = raw_model._z_tax
+                    if zn is None:
+                        zn = z
+                    si = cls_targets.index("species")
+                    gi = cls_targets.index("genus") \
+                        if "genus" in cls_targets else si
+                    ysp, ygn = y[:, si], y[:, gi]
+                    if ddp:
+                        zl = [torch.zeros_like(zn)
+                              for _ in range(world)]
+                        dist.all_gather(zl, zn.detach())
+                        zl[rank] = zn
+                        zn = torch.cat(zl)
+                        sp_l = [torch.zeros_like(ysp)
+                                for _ in range(world)]
+                        gn_l = [torch.zeros_like(ygn)
+                                for _ in range(world)]
+                        dist.all_gather(sp_l, ysp)
+                        dist.all_gather(gn_l, ygn)
+                        ysp, ygn = torch.cat(sp_l), torch.cat(gn_l)
+                    terms.append(args.supcon_weight
+                                 * supcon_loss(zn, ysp, ygn))
+                    term_w.append(1.0)
                 if "replicon" in logits and yc.size(1) > 2:
                     rm2 = yc[:, -1] >= 0
                     if rm2.any():
@@ -1297,12 +1579,25 @@ def main():
                 # taxonomy + the always-on continuous heads keep unit
                 # weight, so enabling annotation heads can never dilute
                 # their gradient share; the optional annotation group is
-                # scaled by --annot-weight as a single block
-                loss = (torch.stack(terms).mean() if terms
-                        else z.new_zeros(()))
-                if annot_terms:
-                    loss = loss + args.annot_weight * torch.stack(
-                        annot_terms).mean()
+                # scaled by --annot-weight as a single block. With
+                # --rank-loss-weights (A3a) the mean becomes a weighted
+                # mean (species = 3.0) and the annotation block is
+                # capped at a 0.20 share of the total loss.
+                if args.rank_loss_weights:
+                    if terms:
+                        wt = torch.tensor(term_w, device=z.device)
+                        loss = (torch.stack(terms) * wt).sum() / wt.sum()
+                    else:
+                        loss = z.new_zeros(())
+                    if annot_terms:
+                        loss = (0.8 * loss + 0.2 * torch.stack(
+                            annot_terms).mean())
+                else:
+                    loss = (torch.stack(terms).mean() if terms
+                            else z.new_zeros(()))
+                    if annot_terms:
+                        loss = loss + args.annot_weight * torch.stack(
+                            annot_terms).mean()
             if train:
                 opt.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
@@ -1375,6 +1670,8 @@ def main():
         t0 = time.time()
         if train_sampler is not None:
             train_sampler.set_epoch(ep)
+            if pair_sampler is not None:
+                pair_sampler.set_epoch(ep)
         tr_loss, _, _ = run(train_ld, train=True)
         va_loss, accs, extras = run(val_ld, train=False)
         msg = "  ".join(f"{t}:{a:.3f}" for t, a in accs.items())
