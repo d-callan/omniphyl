@@ -856,6 +856,50 @@ def main():
         if is_main:
             print(*a, **k)
 
+    def _mem_report(tag):
+        # /proc-based RSS probe (no deps): rank0 main, its forked
+        # workers, and node headroom. Added to diagnose the recurring
+        # mid-epoch SIGKILL at ~175 GB on 4-node gh runs.
+        if not is_main:
+            return
+        try:
+            me = str(os.getpid())
+            kids = []
+            for p in os.listdir("/proc"):
+                if not p.isdigit() or p == me:
+                    continue
+                try:
+                    with open(f"/proc/{p}/stat") as fh:
+                        st = fh.read()
+                    if st.rsplit(")", 1)[1].split()[1] == me:
+                        kids.append(p)
+                except Exception:
+                    continue
+            mine = kidsum = 0
+            for q in [me] + kids:
+                try:
+                    with open(f"/proc/{q}/status") as fh:
+                        for ln in fh:
+                            if ln.startswith("VmRSS"):
+                                if q == me:
+                                    mine = int(ln.split()[1])
+                                else:
+                                    kidsum += int(ln.split()[1])
+                                break
+                except Exception:
+                    pass
+            avail = 0
+            with open("/proc/meminfo") as fh:
+                for ln in fh:
+                    if ln.startswith("MemAvailable"):
+                        avail = int(ln.split()[1])
+                        break
+            log(f"mem[{tag}] main {mine/2**20:.1f}G "
+                f"kids {len(kids)} {kidsum/2**20:.1f}G "
+                f"avail {avail/2**20:.1f}G")
+        except Exception as e:
+            log(f"mem[{tag}] report failed: {e}")
+
     cuda_ok = torch.cuda.is_available() and not args.cpu
     device = (torch.device("cuda", local_rank) if cuda_ok and ddp
               else "cuda" if cuda_ok else "cpu")
@@ -1013,6 +1057,7 @@ def main():
     # shared. Must run BEFORE the first DataLoader iteration -- workers
     # fork lazily on iter(), not at construction.
     gc.freeze()
+    _mem_report("init")
 
     train_ld = DataLoader(train_ds, args.batch_size,
                           shuffle=train_sampler is None,
@@ -1128,7 +1173,9 @@ def main():
         fl_tp = torch.zeros((), device=device)
         fl_fp = torch.zeros((), device=device)
         fl_fn = torch.zeros((), device=device)
-        for x, y, yc in loader:
+        for it_i, (x, y, yc) in enumerate(loader):
+            if train and it_i % 500 == 0:
+                _mem_report(f"it{it_i}")
             if isinstance(x, dict):
                 x = {kk: v.to(device) for kk, v in x.items()}
             else:
@@ -1334,6 +1381,7 @@ def main():
         xmsg = "  ".join(f"{t}:{v:.3f}" for t, v in extras.items())
         log(f"ep {ep:03d} train {tr_loss:.4f} val {va_loss:.4f} | "
             f"{msg} | {xmsg} | {time.time()-t0:.0f}s")
+        _mem_report(f"ep {ep:03d}")
         mean_acc = float(np.mean(list(accs.values())))
         if not is_main:
             best = max(best, mean_acc)
