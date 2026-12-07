@@ -1255,10 +1255,16 @@ def main():
                               drop_last=True,
                               pin_memory=pin,
                               persistent_workers=args.num_workers > 0)
+    # Val workers fork lazily on first iter() at the epoch boundary and
+    # persist for the run's lifetime; each carries ~2G private RSS
+    # (interpreter + COW-dirtied shared pages) measured on Vista GH
+    # nodes (~125G usable). A train-sized val fleet doubled the
+    # process count at ep 001 and pushed nodes into OOM -- cap it.
+    val_workers = min(4, args.num_workers)
     val_ld = DataLoader(val_ds, args.batch_size, shuffle=False,
                         sampler=val_sampler,
-                        num_workers=args.num_workers, pin_memory=pin,
-                        persistent_workers=args.num_workers > 0)
+                        num_workers=val_workers, pin_memory=pin,
+                        persistent_workers=val_workers > 0)
 
     base_ch = len(MS_KS) if args.backbone == "msfcgr" else 1
     model = OmniPhyl(n_classes, args.width,
