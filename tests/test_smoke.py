@@ -35,6 +35,7 @@ from train_omniphyl import (  # noqa: E402
     build_flat_priors, OmniPhyl,
     fcgr_encode_ms, rc_index_map, MS_KS,
     hash_encode, aa_encode, aa_frame_encode, AA_FRAME_DIM,
+    codon_rscu_encode,
     _AA_LUT, AA_LETTERS, AA_ALPHA,
     HASH_K, HASH_BUCKETS, HASH_PAD, HASH_LEN,
     varlen_crop, eval_crop_seq, PE_LEN)
@@ -373,6 +374,25 @@ def test_aux_branches():
     check("aa extra feats in [0,1]",
           bool(((avx[-18:] >= 0) & (avx[-18:] <= 1)).all()),
           avx[-18:].tolist())
+
+    # regression: N-bearing seqs crashed codon_rscu (3-codes[::-1] sent
+    # -1 -> 4 -> cid 64) and silently corrupted aa/aa_frame reverse
+    # frames (fake digit passed the >=0 filter, clipped to codon 63).
+    nseq = seq[:100] + "NNNNN" + seq[105:250] + "RYK" + seq[253:]
+    nrc = nseq.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+    cv = codon_rscu_encode(nseq)
+    check("codon RSCU N-seq no crash + shape",
+          cv.shape == (64,) and bool(np.isfinite(cv).all()),
+          cv.shape)
+    check("codon RSCU RC-invariant",
+          np.allclose(cv, codon_rscu_encode(nrc)))
+    check("aa RC-invariant w/ Ns",
+          np.allclose(aa_encode(nseq), aa_encode(nrc)))
+    # aa_frame rows: F0F1F2 R0R1R2 -- RC seq swaps the halves
+    af, afr = aa_frame_encode(nseq), aa_frame_encode(nrc)
+    check("aa_frame fwd/rev swap under RC w/ Ns",
+          np.allclose(af[:72], afr[72:]) and
+          np.allclose(af[72:], afr[:72]))
 
     # gated fusion: aa branch gated by z_dna, coding_frac on z_dna only
     n_classes = {r: 3 for r in RANKS}

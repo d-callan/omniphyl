@@ -18,6 +18,21 @@ for i, b in enumerate(b"ACGT"):
     BASE2DIGIT[b] = i
     BASE2DIGIT[b + 32] = i  # lowercase
 
+
+def _rc(codes: np.ndarray) -> np.ndarray:
+    """Reverse-complement a BASE2DIGIT digit array, preserving -1.
+
+    The naive ``3 - codes[::-1]`` maps the invalid sentinel -1 -> 4,
+    which survives ``>= 0`` validity filters as a fake 5th base: it
+    overflows the 64-codon index space (IndexError in codon_rscu_encode)
+    or, where indices are clipped, silently masquerades as a real codon
+    (aa_encode/aa_frame_encode). Complement valid digits only.
+    """
+    rc = 3 - codes[::-1]
+    rc[codes[::-1] < 0] = -1
+    return rc
+
+
 # Quadtree pixel layout: digit -> (x,y) step. A=(0,0) C=(0,1) G=(1,0) T=(1,1)
 # x = digit>>1, y = digit&1. Last base of the k-mer is the outermost pixel bit.
 
@@ -375,7 +390,7 @@ def codon_rscu_encode(seq: str) -> np.ndarray:
                                      dtype=np.uint8)]
     stop = _AA_LUT == (AA_ALPHA - 1)          # [64] bool per codon id
     v = np.zeros(RSCU_DIM, dtype=np.float64)
-    for c in (codes, 3 - codes[::-1]):
+    for c in (codes, _rc(codes)):
         for off in range(3):
             n = (len(c) - off) // 3 * 3
             if n <= 0:
@@ -422,7 +437,7 @@ def aa_encode(seq: str, extra: bool = False,
     vec = np.zeros(AA_DIM, dtype=np.float32)
     feats: list[float] = []
     nf = 5 if (extra and v2) else 3
-    for c in (codes, 3 - codes[::-1]):      # forward + reverse-complement
+    for c in (codes, _rc(codes)):           # forward + reverse-complement
         for off in range(3):
             n = (len(c) - off) // 3 * 3
             if n <= 0:
@@ -486,7 +501,7 @@ def aa_frame_encode(seq: str) -> np.ndarray:
                                      dtype=np.uint8)]
     out = np.zeros((6, 24), dtype=np.float32)
     fi = 0
-    for c in (codes, 3 - codes[::-1]):
+    for c in (codes, _rc(codes)):
         for off in range(3):
             n = (len(c) - off) // 3 * 3
             if n > 0:
