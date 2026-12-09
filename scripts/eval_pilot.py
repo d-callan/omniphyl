@@ -72,7 +72,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from train_omniphyl import (OmniPhyl, FragmentDataset, build_cell_lut,
                              build_split, RANKS, CONT_TARGETS,
                              encode_cont_labels, encode_annot_labels,
-                             MS_KS, HASH_K, HASH_PAD,
+                             MS_KS, HASH_K, HASH_PAD, SKETCH_KS,
                              rc_index_map)
 # Canonical implementations now live in src/omniphyl/; train_omniphyl
 # already inserted that path onto sys.path above.
@@ -518,6 +518,9 @@ def main():
                          aux=aux,
                          hash_canon=rc_index_map(HASH_K)
                          if "hash" in aux else None,
+                         sketch_canons={kk: rc_index_map(kk)
+                                        for kk in SKETCH_KS}
+                         if "sketch" in aux else None,
                          jitter=args.jitter_rate,
                          aa_extra=train_args.get("aa_mode") == "gated",
                          eval_crop=args.eval_crop_len,
