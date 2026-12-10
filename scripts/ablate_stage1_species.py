@@ -46,6 +46,10 @@ ARMS: dict[str, str] = {
     "B3a": "--codon-usage",
     # B3b: backbone width 96 -> 128, bottleneck 256 -> 512
     "B3b": "--width 128 --head-bottleneck 512",
+    # U2: union of the KEEPs (A2, A3a) + B3b capacity. Multi-factor by
+    # design -- a stacking check, not an OFAT arm.
+    "U2": ("--cosine-head --flat-prior-tau 0.5 --rank-loss-weights "
+           "--width 128 --head-bottleneck 512"),
 }
 
 # eval-only jitter/attribution arms for completed checkpoints
