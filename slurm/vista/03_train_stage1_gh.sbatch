@@ -8,6 +8,11 @@
 # 03_train_stage1_gh.sbatch -- distributed Stage-1 OmniPhyl-ToL
 # training on 4 x GH200 (plan sec 4.4): ~8.4M windows, 30 epochs,
 # ~4.5-6.5 min/epoch -> ~22 SUs expected. Run 03a smoke first.
+# v2 run: docs/tol-arch-v2.json (U2 union = cosine-head + tau 0.5 +
+# rank-loss-weights + width 128 + head_bottleneck 512; ablation
+# ledger +1.96pt species_M20 over A0). Resume-safe via --resume-auto:
+# v1 died to host-RSS OOM after ep8 at --num-workers 16; gc.freeze()
+# fix is in but unvalidated at scale -- if it recurs, drop to 8 first.
 set -euo pipefail
 module load gcc cuda python3
 
@@ -15,6 +20,7 @@ OMNIPHYL=${OMNIPHYL:-$WORK/omniphyl}
 ENV=${ENV:-$WORK/envs/omniphyl-arm64}
 TOL=${TOL:-$SCRATCH/omniphyl-tol}
 ART=${ART:-$WORK/omniphyl-tol/artifacts}
+OUT=${OUT:-$TOL/runs/stage1_tol_v2}
 PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
 
 MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
@@ -30,16 +36,16 @@ ibrun -np "$SLURM_NNODES" bash -c '
     --master_addr='"$MASTER_ADDR"' --master_port='"$MASTER_PORT"' \
     '"$OMNIPHYL"'/scripts/train_omniphyl.py \
       --packed "'"$TOL"'/corpus_v1/corpus.packed" \
-      --arch-config '"$OMNIPHYL"'/docs/tol-arch-locked.json \
-      --out "'"$TOL"'/runs/stage1_tol_v1" \
+      --arch-config '"$OMNIPHYL"'/docs/tol-arch-v2.json \
+      --out "'"$OUT"'" \
       --epochs 30 --batch-size 1024 --lr 6e-4 --wd 1e-2 \
       --group-sample-temp 0.7 \
       --amp bf16 --num-workers 16 \
       --resume-auto'
 
 # archive immediately: best/last + vocab + curves to $WORK
-mkdir -p "$ART/stage1_tol_v1"
-cp "$TOL/runs/stage1_tol_v1"/{best.pt,last.pt,vocab.json} \
-   "$ART/stage1_tol_v1/" 2>/dev/null || true
-cp "$TOL/runs/stage1_tol_v1"/*.json "$ART/stage1_tol_v1/" 2>/dev/null || true
-echo "stage1 done -> $ART/stage1_tol_v1"
+mkdir -p "$ART/$(basename "$OUT")"
+cp "$OUT"/{best.pt,last.pt,vocab.json} \
+   "$ART/$(basename "$OUT")/" 2>/dev/null || true
+cp "$OUT"/*.json "$ART/$(basename "$OUT")/" 2>/dev/null || true
+echo "stage1 done -> $ART/$(basename "$OUT")"

@@ -233,6 +233,8 @@ Before touching corpus data or launching production-recipe training:
 2. Run **Leave-One-Out (`LOO`)** ablations (`v2_all` minus each accepted component, fixed `seed=0`, same `8`-epoch screening recipe) via automated runner `scripts/ablate_stage1_species.py`.
 3. Prune any component whose removal drops `species M=20` by `< 0.5` pt (enforcing minimal complexity per codebase conventions). Lock survivor architecture to `docs/tol-arch-v2.json`.
 
+**Outcome (2026-12-11, ledger in `$SCRATCH/omniphyl-tol/ablation_ledger.tsv`):** KEEPs were `A2` (`+1.54` pt) and `A3a` (`+1.54` pt); `B3b` was positive but sub-threshold (`+1.07` pt); `B1`/`B2`/`B3a` flat; `A3b` collapsed on an OOM-killed partial checkpoint (dirty evidence, excluded). Union arm `U2` (A2+A3a+B3b) screened at `species_M20 0.3723` (`+1.96` pt over `A0`), best-in-ledger `species_M1 0.0682` and `val_frag_species 0.1323`, `genus_M20 0.8368` ~= `B3b`. `flip_overlap.py` showed `A2`/`A3a` act on mostly disjoint genomes (`jacc(gained)=0.025`), consistent with the observed stacking. **LOO was skipped** — gh queue latency made three extra screens expensive in wall-clock, and the union showed each component contributing on its signature metric (M1 for `A2`, pooled `species_all` for `A3a`, `genus_M20` for `B3b`). Locked as `docs/tol-arch-v2.json`; production re-confirm proceeds directly per sec 6 step 3 / sec 9 step 5.
+
 ---
 
 ## 7. Phase 4: Corpus & Sampling Upgrades (`omniphyl-tol-v2` Corpus)

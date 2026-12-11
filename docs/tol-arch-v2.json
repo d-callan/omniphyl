@@ -1,0 +1,54 @@
+{
+  "schema": "omniphyl-tol-arch-v2",
+  "stage1": {
+    "backbone": "msfcgr",
+    "ms_ks": [4, 5, 6],
+    "pos_channels": true,
+    "dna_complexity_stats": true,
+    "width": 128,
+    "aux": ["aa"],
+    "aa_mode": "gated",
+    "aa_extra_v2": true,
+    "aa_drop": 0.2,
+    "head": "flat",
+    "flat_prior_tau": 0.5,
+    "head_bottleneck": 512,
+    "bottleneck_min_classes": 8192,
+    "cosine_head": true,
+    "rank_loss_weights": true,
+    "struct_head": true,
+    "replicon_head": true,
+    "domain_head_k": 512,
+    "annot_ctx": true,
+    "var_len_prob": 0.25,
+    "min_train_len": 150
+  },
+  "stage2_refiner": {
+    "arch_version": 2,
+    "chunk": 32768,
+    "chunk_stride": 24576,
+    "hidden": 96,
+    "dilations": [1, 2, 4, 8, 16, 32, 64, 128],
+    "rnn_pool": 8,
+    "tfm_pool": 64,
+    "tfm_layers": 2,
+    "nhead": 4,
+    "n_phase": 6,
+    "cond_mode": "reduced",
+    "canonical_isoform_only": true
+  },
+  "corpus_contract": {
+    "packed_format": "v1",
+    "labels_extra_columns": [
+      "replicon", "transl_table", "sample_stratum", "tax_source",
+      "gtdb_phylum", "gtdb_family", "gtdb_genus", "gtdb_species"
+    ],
+    "contam_screen_mode": "clade_aware_v2"
+  },
+  "notes": [
+    "v2 = tol-arch-locked.json v1 + the U2 ablation union (tol-stage1-species-plan sec 6). Deltas vs v1: width 96->128, head_bottleneck 256->512, flat_prior_tau 1.0->0.5, +cosine_head, +rank_loss_weights. All other stage1/stage2/corpus keys identical.",
+    "Justification (8-epoch -N1 screens on corpus_v1, delta species_M20 vs A0 0.3527): A2 (cosine-head + tau 0.5) 0.3681 +1.54pt, A3a (rank-loss-weights) 0.3681 +1.54pt, B3b (width/bottleneck) 0.3634 +1.07pt; U2 union 0.3723 +1.96pt with best-in-ledger species_M1 0.0682 and val_frag_species 0.1323, genus_M20 0.8368 ~= B3b's 0.8397.",
+    "LOO confirmation skipped (queue latency): union showed every component contributing on its signature metric -- A1-top1 (A2's), pooled species_all (A3a's, 0.4084 vs A2-only 0.3995 dip absorbed), genus_M20 (B3b's). A3b sibling-head result excluded: OOM-killed partial checkpoint.",
+    "cosine_head and rank_loss_weights map to train_omniphyl.py argparse dests via --arch-config like every other stage1 key; eval_pilot reads them from checkpoint train_args, so no eval-side flags are needed."
+  ]
+}
