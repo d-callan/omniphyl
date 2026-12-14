@@ -822,7 +822,8 @@ class OmniPhylPredictor:
                 ta.get("bottleneck_min_classes") or 8192),
             replicon_head=bool(ta.get("replicon_head")),
             dna_stats=bool(ta.get("dna_stats")),
-            aa_extra_v2=bool(ta.get("aa_extra_v2")))
+            aa_extra_v2=bool(ta.get("aa_extra_v2")),
+            cosine_head=bool(ta.get("cosine_head")))
         self.model.load_state_dict(ckpt["model"])
 
         # --- missing-head warnings (graceful degradation) ---------------
