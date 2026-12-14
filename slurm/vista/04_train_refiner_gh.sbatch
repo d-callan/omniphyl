@@ -5,9 +5,10 @@
 #SBATCH -t 12:00:00
 #SBATCH -o refiner_train.%j.out
 # 04_train_refiner_gh.sbatch -- Stage-1 .res.pkl cache + Refiner v2
+# (v2: stage1_tol_v2 ckpt, refiner_v2 cache/out, tol-arch-v2.json)
 # DDP + unified bundle (plan sec 4.5): 72-genome panel split across
 # 2 GH200s, then 2-node refiner training, then the hardware-portable
-# omniphyl_tol_v1_bundled.pt export.
+# omniphyl_tol_v2_bundled.pt export.
 set -euo pipefail
 module load gcc cuda python3
 
@@ -16,9 +17,11 @@ ENV=${ENV:-$WORK/envs/omniphyl-arm64}
 TOL=${TOL:-$SCRATCH/omniphyl-tol}
 ART=${ART:-$WORK/omniphyl-tol/artifacts}
 PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
-S1CKPT="$ART/stage1_tol_v1/best.pt"
+S1CKPT=${S1CKPT:-$TOL/runs/stage1_tol_v2/best.pt}
 PANEL_PLAN="$ART/refiner_v1_selection.tsv"
-CACHE_DIR="$TOL/refiner_v1/stage1_cache"
+# res.pkl files are keyed by accession only -- a stage1-versioned
+# dir prevents silently reusing v1 posteriors.
+CACHE_DIR="$TOL/refiner_v2/stage1_cache"
 
 cd "$OMNIPHYL"
 mkdir -p "$CACHE_DIR"
@@ -66,20 +69,20 @@ ibrun -np "$SLURM_NNODES" bash -c '
     --nproc_per_node=1 --node_rank="$NODE_RANK" \
     --master_addr='"$MASTER_ADDR"' --master_port='"$MASTER_PORT"' \
     '"$OMNIPHYL"'/scripts/train_refiner.py \
-      --arch-config '"$OMNIPHYL"'/docs/tol-arch-locked.json \
+      --arch-config '"$OMNIPHYL"'/docs/tol-arch-v2.json \
       --model '"$S1CKPT"' --cache-dir '"$CACHE_DIR"' \
       '"${DATA_ARGS[@]}"' \
       --balance-genomes --amp bf16 \
       --epochs 25 --batch-size 16 \
-      --out "'"$TOL"'/runs/refiner_tol_v1" \
+      --out "'"$TOL"'/runs/refiner_tol_v2" \
       --resume-auto'
 
 # 3C. Bundle: unwrap DDP, strip _orig_mod. keys, CPU fp32, primitive
 #     metadata; stage1 + refiner checkpoints in one portable file.
 "$PY" "$OMNIPHYL/scripts/bundle_tol_ckpt.py" \
   --stage1 "$S1CKPT" \
-  --refiner "$TOL/runs/refiner_tol_v1/best.pt" \
-  --out "$ART/omniphyl_tol_v1_bundled.pt" \
-  --metadata-json "$ART/omniphyl_tol_v1_bundled.metadata.json"
-cp "$TOL/runs/refiner_tol_v1"/{best.pt,last.pt} "$ART/" 2>/dev/null || true
+  --refiner "$TOL/runs/refiner_tol_v2/best.pt" \
+  --out "$ART/omniphyl_tol_v2_bundled.pt" \
+  --metadata-json "$ART/omniphyl_tol_v2_bundled.metadata.json"
+cp "$TOL/runs/refiner_tol_v2"/{best.pt,last.pt} "$ART/" 2>/dev/null || true
 echo "refiner done -> $ART"
