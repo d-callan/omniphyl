@@ -30,6 +30,7 @@ dtilde/e_lex channels for 25% of chunks.
 """
 
 import argparse
+import gzip
 import json
 import math
 import os
@@ -100,7 +101,8 @@ def parse_training_gff(path: str) -> dict:
     out = defaultdict(lambda: {"cds": defaultdict(
         lambda: {"strand": "+", "ivs": []}),
         "tx2gene": {}, "mane": set(), "rna": []})
-    with open(path) as fh:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as fh:
         for line in fh:
             if not line.strip() or line.startswith("#"):
                 continue
