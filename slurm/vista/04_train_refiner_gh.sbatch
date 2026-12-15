@@ -71,11 +71,11 @@ ibrun -np "$SLURM_NNODES" bash -c '
     '"$OMNIPHYL"'/scripts/train_refiner.py \
       --arch-config '"$OMNIPHYL"'/docs/tol-arch-v2.json \
       --model '"$S1CKPT"' --cache-dir '"$CACHE_DIR"' \
-      '"${DATA_ARGS[@]}"' \
+      '"$@"' \
       --balance-genomes --amp bf16 \
       --epochs 25 --batch-size 16 \
       --out "'"$TOL"'/runs/refiner_tol_v2" \
-      --resume-auto'
+      --resume-auto' _ "${DATA_ARGS[@]}"
 
 # 3C. Bundle: unwrap DDP, strip _orig_mod. keys, CPU fp32, primitive
 #     metadata; stage1 + refiner checkpoints in one portable file.
