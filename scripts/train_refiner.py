@@ -174,7 +174,12 @@ def build_refiner_labels(rows, L, rna_ivs=()):
     coverage."""
     by_tx = defaultdict(list)
     for tx, strand, (s, e) in rows:
-        by_tx[(tx, strand)].append((s, e))
+        # clip to the filtered contig: gff coords can overshoot L
+        # (max_bp-truncated seqids, fuzzy > ends) -> else the phase
+        # broadcast and site writes below go out of bounds
+        s, e = max(s, 0), min(e, L)
+        if s < e:
+            by_tx[(tx, strand)].append((s, e))
     cov = np.zeros((2, L), bool)
     int_ivs = []
     for (_tx, strand), ivs in by_tx.items():
