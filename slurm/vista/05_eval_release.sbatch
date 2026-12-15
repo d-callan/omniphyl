@@ -17,17 +17,17 @@ ART=${ART:-$WORK/omniphyl-tol/artifacts}
 PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
 
 cd "$OMNIPHYL"
-mkdir -p "$ART/eval_report"
+mkdir -p "$ART/eval_report_v2"
 
 "$PY" scripts/eval_tol_suite.py \
-  --stage1 "$ART/stage1_tol_v1/best.pt" \
-  --refiner "$ART/omniphyl_tol_v1_bundled.pt" \
+  --stage1 "$TOL/runs/stage1_tol_v2/best.pt" \
+  --refiner "$ART/omniphyl_tol_v2_bundled.pt" \
   --panel-plan "$ART/refiner_v1_selection.tsv" \
   --corpus-labels "$TOL/corpus_v1/screened/labels_screened.tsv" \
   --fragments "$TOL/corpus_v1/screened/fragments_screened.fna" \
   --cache-dir "$TOL/cache" \
-  --stage1-cache "$TOL/refiner_v1/stage1_cache" \
-  --outdir "$ART/eval_report" \
+  --stage1-cache "$TOL/refiner_v2/stage1_cache" \
+  --outdir "$ART/eval_report_v2" \
   --workers 16
 
-echo "eval report -> $ART/eval_report/{metrics.json,REPORT.md}"
+echo "eval report -> $ART/eval_report_v2/{metrics.json,REPORT.md}"
