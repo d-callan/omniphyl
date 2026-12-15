@@ -74,15 +74,16 @@ ibrun -np "$SLURM_NNODES" bash -c '
       '"${DATA_ARGS[*]}"' \
       --balance-genomes --amp bf16 \
       --epochs 25 --batch-size 16 \
-      --out "'"$TOL"'/runs/refiner_tol_v2" \
+      --out "'"$TOL"'/runs/refiner_tol_v2.pt" \
       --resume-auto'
 
 # 3C. Bundle: unwrap DDP, strip _orig_mod. keys, CPU fp32, primitive
 #     metadata; stage1 + refiner checkpoints in one portable file.
+#     (train_refiner --out is a FILE path -- the best-epoch ckpt.)
 "$PY" "$OMNIPHYL/scripts/bundle_tol_ckpt.py" \
   --stage1 "$S1CKPT" \
-  --refiner "$TOL/runs/refiner_tol_v2/best.pt" \
+  --refiner "$TOL/runs/refiner_tol_v2.pt" \
   --out "$ART/omniphyl_tol_v2_bundled.pt" \
   --metadata-json "$ART/omniphyl_tol_v2_bundled.metadata.json"
-cp "$TOL/runs/refiner_tol_v2"/{best.pt,last.pt} "$ART/" 2>/dev/null || true
+cp "$TOL/runs/refiner_tol_v2.pt" "$ART/refiner_tol_v2.pt" 2>/dev/null || true
 echo "refiner done -> $ART"
