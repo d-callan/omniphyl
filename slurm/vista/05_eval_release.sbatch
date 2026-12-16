@@ -2,7 +2,7 @@
 #SBATCH -J tol_eval_release
 #SBATCH -p gh
 #SBATCH -N 1 -n 1
-#SBATCH -t 02:00:00
+#SBATCH -t 12:00:00
 #SBATCH -o eval_release.%j.out
 # 05_eval_release.sbatch -- full ToL eval suite + release gate
 # (plan sec 5): metrics.json + REPORT.md under

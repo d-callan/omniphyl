@@ -138,13 +138,18 @@ def main() -> int:
 
     # ---- profiling eval (plan 5.1) -------------------------------------
     if (args.stage1 and args.corpus_labels and args.fragments):
-        rc, _ = run([sys.executable, str(here / "eval_pilot.py"),
-                     "--model", str(args.stage1),
-                     "--labels", str(args.corpus_labels),
-                     "--fragments", str(args.fragments),
-                     "--outdir", str(args.outdir / "eval_pilot"),
-                     "--val-only", "--num-workers", str(args.workers)],
-                    logs / "eval_pilot.log")
+        # resume-friendly: results.json only exists if the prior run
+        # completed, so reuse it and spend walltime on unfinished gates
+        if (args.outdir / "eval_pilot" / "results.json").exists():
+            rc = 0
+        else:
+            rc, _ = run([sys.executable, str(here / "eval_pilot.py"),
+                         "--model", str(args.stage1),
+                         "--labels", str(args.corpus_labels),
+                         "--fragments", str(args.fragments),
+                         "--outdir", str(args.outdir / "eval_pilot"),
+                         "--val-only", "--num-workers", str(args.workers)],
+                        logs / "eval_pilot.log")
         gate("profiling_val", "ran" if rc == 0 else "fail", rc=rc,
              note="Top-1/Macro-F1/ECE/Cov@P90 + abstention metrics "
                   "emitted by eval_pilot; see eval_pilot/ outputs")
@@ -186,13 +191,17 @@ def main() -> int:
                         for c in contigs]
                        if contigs else [f"{name},{res_pkl},{gff}"])
         out_json = args.outdir / f"genes_{acc}.json"
-        cmd = [sys.executable, str(here / "eval_refiner_panel.py"),
-               "--ckpt", str(refiner_ckpt),
-               "--device", "cuda",
-               "--out", str(out_json)]
-        for spec in panel_specs:
-            cmd += ["--panel", spec]
-        rc, _ = run(cmd, logs / f"genes_{acc}.log")
+        rc = 0
+        # resume: a finished gate leaves its out_json behind; the big-euk
+        # gates are the walltime risk so don't redo the cheap ones
+        if not out_json.exists():
+            cmd = [sys.executable, str(here / "eval_refiner_panel.py"),
+                   "--ckpt", str(refiner_ckpt),
+                   "--device", "cuda",
+                   "--out", str(out_json)]
+            for spec in panel_specs:
+                cmd += ["--panel", spec]
+            rc, _ = run(cmd, logs / f"genes_{acc}.log")
         if rc != 0 or not out_json.exists():
             gate(f"genes:{name}", "fail", rc=rc)
             continue
