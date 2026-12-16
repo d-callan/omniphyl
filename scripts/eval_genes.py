@@ -21,6 +21,7 @@ Usage:
 """
 
 import argparse
+import gzip
 import json
 import re
 import sys
@@ -57,7 +58,8 @@ def parse_cds(path: str) -> dict[str, list[tuple[str, str, tuple]]]:
     coords. Only 'CDS' rows (plus 'CDS'-like: 'cds' feature name used by
     some tools) are kept."""
     feats = defaultdict(list)
-    with open(path) as fh:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as fh:
         for line in fh:
             if not line.strip() or line.startswith("#"):
                 continue
