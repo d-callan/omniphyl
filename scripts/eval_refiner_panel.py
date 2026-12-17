@@ -20,9 +20,11 @@ Usage:
       --out panel_report.json [--device cpu]
 
 Contig defaults to the largest annotated contig present in both the
-res.pkl results and the GFF. Prokaryotic panels decode with the full
-STARTS codon set (matching run_annotate); --redecode in eval_errors
-is ATG-only and understates bacteria/archaea.
+res.pkl results and the GFF. Per-contig genetic code is resolved
+(explicit --gcode > res.gcode > pkl['gcode']) and drives both the
+stop set (_gcode_stops) and, on prokaryotic/mitochondrial contigs,
+the start set (GCODE_STARTS) -- matching run_annotate so panel
+metrics reflect production decoding.
 """
 import argparse
 import json
@@ -39,7 +41,9 @@ sys.path.insert(0, str(ROOT / "src"))
 from eval_genes import (parse_cds, _merge, _overlap_len,  # noqa: E402
                         _metrics)
 from eval_errors import classify_contig, summarize     # noqa: E402
-from omniphyl.annotate import STOPS, STARTS            # noqa: E402
+from omniphyl.annotate import (STOPS, STARTS,           # noqa: E402
+                               _gcode_stops)
+from omniphyl.encode import GCODE_STARTS               # noqa: E402
 from omniphyl.refiner import (load_refiner, refiner_tracks,  # noqa: E402
                               decode_with_refiner,
                               ST_INT_P, ST_INT_M, ST_CDS_P, ST_CDS_M,
@@ -173,6 +177,10 @@ def main():
     ap.add_argument("--panel", action="append", required=True,
                     metavar="NAME,RES_PKL,REF_GFF[,CONTIG]",
                     help="repeatable panel entry")
+    ap.add_argument("--gcode", type=int, default=None,
+                    help="override genetic code for all panels "
+                         "(default: per-contig res.gcode, else "
+                         "pkl['gcode'], else 1)")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -196,18 +204,24 @@ def main():
         seq = pkl["contig_seqs"][res.contig]
         seq_u = seq.upper()
         L = len(seq_u)
-        gcode = pkl.get("gcode", 1)
+        c_gcode = (args.gcode or getattr(res, "gcode", None)
+                   or pkl.get("gcode", 1))
+        c_stops = _gcode_stops(c_gcode)
         dom = (res.taxon.names.get("domain")
                if getattr(res, "taxon", None) else None)
         euk = dom == "Eukaryota"
-        starts = ("ATG",) if euk else STARTS
+        prok = dom in ("Bacteria", "Archaea", "Viruses")
+        mt = getattr(res, "replicon", None) == "mitochondrion"
+        starts = (GCODE_STARTS.get(c_gcode, STARTS)
+                  if (prok or mt) else ("ATG",))
 
-        p_state, p_site, _p_phase = refiner_tracks(ref, seq_u, res,
-                                         gcode=gcode,
+        p_state, p_site, p_phase = refiner_tracks(ref, seq_u, res,
+                                         gcode=c_gcode,
                                          device=args.device)
-        genes = decode_with_refiner(ref, seq, res, stops=STOPS,
-                                    euk=euk, gcode=gcode,
+        genes = decode_with_refiner(ref, seq, res, stops=c_stops,
+                                    euk=euk, gcode=c_gcode,
                                     p_state=p_state, p_site=p_site,
+                                    p_phase=p_phase,
                                     starts=starts,
                                     device=args.device)
         pred_intr = [(d, a) for g in genes
@@ -220,7 +234,7 @@ def main():
         pi = np.maximum(p_state[:, ST_INT_P], p_state[:, ST_INT_M])
         f1 = _nuc_exon_f1(ref_rows_all[res.contig], genes)
         row = {"contig": res.contig, "domain": dom, "euk": euk,
-               "gcode": (getattr(res, "gcode", None) or gcode),
+               "gcode": c_gcode,
                "n_pred": len(genes), "n_pred_introns": len(pred_intr),
                "frac_bases_p_int>0.5": round(float((pi > 0.5).mean()),
                                              4),

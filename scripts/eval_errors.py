@@ -27,8 +27,10 @@ Usage:
 
 By default the cached r.genes (decoded during the original annotate
 run, with the run's own euk/prok mode) are scored -- this matches what
-went into the GFF3. --redecode re-runs decode_with_refiner, deriving
-euk from the cached taxon call (domain == Eukaryota)."""
+went into the GFF3. --redecode re-runs decode_with_refiner with
+production parity: per-contig genetic code (res.gcode over the pkl
+default) drives the stop set, and prokaryotic/mitochondrial contigs
+decode with GCODE_STARTS rather than ATG-only."""
 import argparse
 import json
 import pickle
@@ -40,7 +42,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from eval_genes import parse_cds, _merge, _overlap_len
-from omniphyl.annotate import _exon_bounds, STOPS
+from omniphyl.annotate import (_exon_bounds, STOPS, STARTS,
+                               _gcode_stops)
+from omniphyl.encode import GCODE_STARTS
 from omniphyl.io import revcomp
 from omniphyl.refiner import load_refiner, decode_with_refiner
 
@@ -245,10 +249,18 @@ def main():
             continue
         if ref is not None:
             dom = (r.taxon.names.get("domain") if r.taxon else None)
+            c_gcode = getattr(r, "gcode", None) or gcode
+            c_stops = (_gcode_stops(c_gcode) if c_gcode != gcode
+                       else stops)
+            prok = dom in ("Bacteria", "Archaea", "Viruses")
+            mt = getattr(r, "replicon", None) == "mitochondrion"
+            starts = (GCODE_STARTS.get(c_gcode, STARTS)
+                      if (prok or mt) else ("ATG",))
             genes = decode_with_refiner(ref, seqs[r.contig], r,
-                                        stops=stops,
+                                        stops=c_stops,
                                         euk=(dom == "Eukaryota"),
-                                        gcode=gcode, device=a.device)
+                                        gcode=c_gcode, starts=starts,
+                                        device=a.device)
         else:
             genes = r.genes
         per_contig[r.contig] = classify_contig(r.contig, ref_rows_all, genes,

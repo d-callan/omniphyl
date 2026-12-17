@@ -1024,6 +1024,121 @@ def test_refiner_v2():
     check("peakAcc off-site", _peak_acc(tl_off, y) == 0.0)
 
 
+def test_refiner_decoder_tier1():
+    """Tier-1 decoder regressions (zero-retraining plan section 1):
+    3-frame ORF-scan break, ST_DUAL in strand p_cds, p_phase in the
+    candidate score, and _rescue_chains score-ordered branching."""
+    print("[refiner decoder tier1]")
+    from omniphyl.annotate import STOPS, _spliced, _emit_spliced_orfs
+    from omniphyl.refiner import (decode_with_refiner, _refiner_orfs,
+                                  _rescue_chains,
+                                  S_START_P, S_STOP_P,
+                                  S_START_M, S_STOP_M)
+
+    # ---- 3-frame break: a frame-0 ATG with no downstream stop must
+    # not suppress the frame-1 gene downstream of it -----------------
+    L = 300
+    seq = _place("A" * L, [(0, "ATG"), (61, "ATG"), (160, "TAA")])
+    p_cds = np.zeros(L, np.float32)
+    p_cds[40:220] = 0.9
+    p_bg = 1.0 - p_cds
+    p_zero = np.zeros(L, np.float32)
+    p_start = np.zeros(L, np.float32)
+    p_start[61] = 0.9
+    p_stop = np.zeros(L, np.float32)
+    p_stop[160] = 0.9
+    res = _mk_result(L, 50)
+    gs = _refiner_orfs(seq, list(range(L)), 0, L, [], "+", L, res,
+                       STOPS, 90, seq, p_cds, p_zero, p_zero, p_bg,
+                       p_start, p_stop, [], {})
+    check("frame1 gene survives frame0 stall",
+          len(gs) == 1 and gs[0]["start"] == 61
+          and gs[0]["end"] == 163, gs)
+
+    in_coding = np.array([0., .9, .9, .9, 0., 0.])
+    cscore = np.array([0., .8, .8, .8, 0., 0.])
+    res2 = _mk_result(L, 50, btr=[(1, 2, 0, 0.6)])
+    cands = _emit_spliced_orfs(seq, list(range(L)), 0, L, res2, STOPS,
+                               "+", 90, [], in_coding, seq, cscore,
+                               False, 0.5, [])
+    check("emit_spliced frame1 gene survives",
+          len(cands) == 1 and cands[0]["start"] == 61
+          and cands[0]["end"] == 163, cands)
+
+    # ---- ST_DUAL: antisense overlap labels bases dual, not +/- -----
+    # + gene [300,1101), - gene [600,1500); the [600,1101) overlap is
+    # dual-coded so neither strand's p_cds may collapse there
+    L2 = 2000
+    seq2 = _place("A" * L2, [(300, "ATG"), (1098, "TAA"),
+                             (1497, "CAT"), (600, "TTA")])
+    ps = np.zeros((L2, 7), np.float32)
+    ps[:, 0] = 1.0
+    ps[300:600, [1, 0]] = (0.9, 0.1)
+    ps[600:1101, [6, 0]] = (0.9, 0.1)
+    ps[1101:1500, [3, 0]] = (0.9, 0.1)
+    si = np.zeros((L2, 8), np.float32)
+    si[300, S_START_P] = si[1098, S_STOP_P] = 0.9
+    si[1499, S_START_M] = si[602, S_STOP_M] = 0.9
+    res3 = _mk_result(L2, 50, coding=[(6, 30, 0.7)],
+                      frame=[(6, 30, 0, 0.8)])
+    genes = decode_with_refiner(None, seq2, res3, stops=STOPS,
+                                euk=False, p_state=ps, p_site=si)
+    coords = sorted((g["strand"], g["start"], g["end"]) for g in genes)
+    check("dual-coded genes on both strands",
+          coords == [("+", 300, 1101), ("-", 600, 1500)], coords)
+
+    # ---- _rescue_chains: branching must rank by candidate score ----
+    # leftmost-coordinate hit[:3] picks the three low-scoring decoys;
+    # score-ranked slicing keeps the true (80,105) intron
+    s_seq = _place("A" * 400, [(0, "ATG"), (99, "TAA"), (106, "TAA"),
+                               (300, "TAA")])
+    cands_p = [(0.1, 20, 200), (0.1, 40, 210), (0.1, 60, 220),
+               (5.0, 80, 105)]
+    out = _rescue_chains(s_seq, 0, 400, cands_p, STOPS, set())
+    check("rescue keeps best-scored intron", [(80, 105)] in out, out)
+
+    # ---- p_phase in score: a mis-phased 1-bp-shifted splice chain
+    # beats the true chain on length alone; phase support must flip it
+    L4 = 1300
+    seq4 = _place("A" * L4, [(300, "ATG"), (1000, "TAA"),
+                             (1004, "TAA")])
+    p_cds4 = np.zeros(L4, np.float32)
+    p_cds4[300:1010] = 0.9
+    p_bg4 = 1.0 - p_cds4
+    p_zero4 = np.zeros(L4, np.float32)
+    p_start4 = np.zeros(L4, np.float32)
+    p_start4[300] = 0.9
+    p_stop4 = np.zeros(L4, np.float32)
+    p_stop4[1000] = p_stop4[1004] = 0.9
+    pp = np.full((L4, 3), 0.03, np.float32)
+    for x in range(300, 700):
+        pp[x, (x - 300) % 3] = 0.9
+    for x in range(700, 1010):
+        pp[x, (x - 400) % 3] = 0.9
+    res4 = _mk_result(L4, 50)
+    lo, hi = 250, 1150
+    ill = {(600, 700): 2.0, (600, 701): 2.0}
+    seq_t, pos_t = _spliced(seq4, lo, hi, [(600, 700)])
+    seq_d, pos_d = _spliced(seq4, lo, hi, [(600, 701)])
+
+    def orfs(seq_s, pos, chain, phase):
+        return _refiner_orfs(seq_s, pos, lo, hi, chain, "+", L4, res4,
+                             STOPS, 90, seq4, p_cds4, p_zero4, p_zero4,
+                             p_bg4, p_start4, p_stop4, [], ill,
+                             starts=("ATG",), pp=phase)
+
+    st = orfs(seq_t, pos_t, [(600, 700)], pp)
+    sd = orfs(seq_d, pos_d, [(600, 701)], pp)
+    check("phase-consistent chain wins",
+          st and sd and st[0]["score"] > sd[0]["score"],
+          [(g["score"] for g in st), (g["score"] for g in sd)])
+    st_np = orfs(seq_t, pos_t, [(600, 700)], None)
+    sd_np = orfs(seq_d, pos_d, [(600, 701)], None)
+    check("phase head flips length bias",
+          st_np and sd_np and sd_np[0]["score"] > st_np[0]["score"],
+          [g["score"] for g in sd_np])
+
+
 # --------------------------------------------- annotate end-to-end -------
 
 
@@ -1116,7 +1231,7 @@ def main():
            test_fuse_region_fallback, test_apply_ablate,
            test_decode_stop_rescue_multi_intron,
            test_coarse_tracks, test_refiner, test_refiner_v2,
-           test_annotate_e2e]
+           test_refiner_decoder_tier1, test_annotate_e2e]
     for f in fns:
         f()
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")

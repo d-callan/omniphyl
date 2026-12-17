@@ -181,6 +181,15 @@ def _gcode_prior(taxon_names: dict, replicon: str) -> dict:
     return p
 
 
+# CTG clade (code 12) lineage keys, matched as substrings of the
+# joined lowercase rank names; 'candida' is matched as a whole token
+# separately in _gcode_lookup because it is also a common species
+# epithet outside the clade.
+_CTG_CLADE_KEYS = ("debaryomycet", "scheffersomyces", "lodderomyces",
+                   "meyerozyma", "metschnikowia", "clavispora",
+                   "spathaspora", "wickerhamomyces")
+
+
 def _gcode_lookup(taxon_names: dict, replicon: str) -> int:
     """Standard-stop code from taxon/replicon when LLR cannot run.
 
@@ -191,7 +200,13 @@ def _gcode_lookup(taxon_names: dict, replicon: str) -> int:
     names = " ".join(n.lower() for n in taxon_names.values())
     if replicon == "plastid":
         return 11
-    if "saccharomyc" in names:
+    # code 12 = CUG->Ser reassignment, attested only in the
+    # Debaryomycetaceae / CTG clade. 'saccharomyc' substring-matched
+    # Saccharomycetes/-tales/-taceae/Saccharomyces itself, assigning
+    # code 12 to S. cerevisiae (which is standard code 1); restrict to
+    # explicit CTG-clade lineages instead.
+    if ("candida" in names.split()
+            or any(k in names for k in _CTG_CLADE_KEYS)):
         return 12
     if (replicon == "plasmid_or_viral"
             or "bacteria" in names or "archaea" in names):
@@ -1597,14 +1612,26 @@ def _emit_spliced_orfs(seq_s, pos, lo, hi, res, stops, strand,
         tseq, tpos = revcomp(seq_s), pos[::-1]
     n = len(tseq)
     by_stop: dict = {}
+    # next in-frame stop codon per start position, O(n) backwards per
+    # reading frame. t advances by 1 across ALL three frames, so a
+    # start with no downstream stop must skip (continue), never break
+    # -- the old `break` aborted the whole scan the first time any
+    # frame ran out of stops, silently dropping every later gene.
+    next_stop = [-1] * n
+    for f in range(3):
+        last = -1
+        # largest codon start <= n - 3 with index % 3 == f
+        end_i = n - 3 - ((n - 3 - f) % 3)
+        for i in range(end_i, -1, -3):
+            if tseq[i:i + 3] in stops:
+                last = i
+            next_stop[i] = last
     for t in range(n - 2):
         if tseq[t:t + 3] != "ATG":
             continue
-        u = t + 3
-        while u + 3 <= n and tseq[u:u + 3] not in stops:
-            u += 3
-        if u + 3 > n:
-            break  # no stop downstream for this or any later start
+        u = next_stop[t + 3] if t + 3 <= n - 3 else -1
+        if u < 0:
+            continue
         if strand == "+":
             a, bnd = tpos[t], tpos[u + 2] + 1
         else:

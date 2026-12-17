@@ -12,6 +12,7 @@ Spec: docs/neural-refiner-plan.md.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +72,8 @@ DEC_BRIDGE_PINT = 0.15   # mean intron posterior over a locus gap that
                          # bridges two adjacent loci (long introns
                          # whose state signal decays mid-span split a
                          # gene into two loci otherwise)
+DEC_W_FRAME = 0.3        # Stage-1 p_frame weight in _refiner_orfs
+                         # eff_frame when the v2 phase head is present
 
 METAZOAN_PHYLA = frozenset({
     "chordata", "arthropoda", "nematoda", "mollusca", "annelida",
@@ -537,7 +540,12 @@ def _refiner_decode_strand(seq_u, L, p_state, p_site, res, strand,
     """
     if strand == "+":
         s_seq = seq_u
-        p_cds = p_state[:, ST_CDS_P]
+        # ST_DUAL bases are CDS on BOTH strands (train_refiner assigns
+        # overlapping opposite-strand CDS exclusively to ST_DUAL) --
+        # dropping them zeroes p_cds exactly where real antisense
+        # overlap exists. p_other stays single-strand so the strand
+        # share term still discriminates shadow ORFs.
+        p_cds = p_state[:, ST_CDS_P] + p_state[:, ST_DUAL]
         p_int = p_state[:, ST_INT_P]
         p_other = p_state[:, ST_CDS_M]
         p_start, p_stop = p_site[:, S_START_P], p_site[:, S_STOP_P]
@@ -546,7 +554,7 @@ def _refiner_decode_strand(seq_u, L, p_state, p_site, res, strand,
         pp = p_phase[:, :3] if p_phase is not None else None
     else:
         s_seq = revcomp(seq_u)
-        p_cds = p_state[::-1, ST_CDS_M]
+        p_cds = p_state[::-1, ST_CDS_M] + p_state[::-1, ST_DUAL]
         p_int = p_state[::-1, ST_INT_M]
         p_other = p_state[::-1, ST_CDS_P]
         p_start = p_site[::-1, S_START_M]
@@ -800,7 +808,14 @@ def _rescue_chains(s_seq, lo, hi, cands_p, stops, have):
     caps combinatorial blow-up on decoy-rich loci."""
     n = hi - lo
     out = []
+    # cands_p is (ll, d, a) sorted by (d, a); rescue hits must rank by
+    # SCORE, not coordinate -- sorted-by-d hit[:3] picks the three
+    # leftmost decoy donors over a higher-scoring true donor.
+    cands_d = [c[1] for c in cands_p]
+    max_d = cands_d[-1] if cands_d else -1
     for t0 in range(0, n - 2):
+        if lo + t0 >= max_d:
+            break  # no excisable candidate can start downstream
         if s_seq[lo + t0:lo + t0 + 3] != "ATG":
             continue
         # Transcript coords between excisions are contiguous, so tx is
@@ -837,11 +852,15 @@ def _rescue_chains(s_seq, lo, hi, cands_p, stops, have):
                     new_beam.append((nxt, runs, tlen, exc))
                     continue
                 # candidates spanning this stop codon that are still
-                # free (not excised and not overlapping an excision)
-                hit = [cand for cand in cands_p
-                       if cand[1] <= tail[0] and tail[2] < cand[2]
-                       and not any(cand[1] < ea and cand[2] > ed
-                                   for ed, ea in exc)]
+                # free (not excised and not overlapping an excision);
+                # donors are sorted so only the d <= tail[0] prefix is
+                # inspected, and the slice is ranked by score
+                hit = sorted((cand for cand
+                              in cands_p[:bisect_right(cands_d, tail[0])]
+                              if tail[2] < cand[2]
+                              and not any(cand[1] < ea and cand[2] > ed
+                                          for ed, ea in exc)),
+                             key=lambda x: -x[0])
                 if not hit:
                     if exc and exc not in have:
                         have.add(exc)
@@ -877,7 +896,18 @@ def _rescue_chains(s_seq, lo, hi, cands_p, stops, have):
                                      exc + ((d, a),)))
             if not new_beam:
                 break
-            beam = new_beam[:4]
+            # dedupe identical (position, excision-set) states that
+            # branch convergence produces, before the width-4 cap
+            seen_st = set()
+            beam = []
+            for st in new_beam:
+                key = (st[0], st[3])
+                if key in seen_st:
+                    continue
+                seen_st.add(key)
+                beam.append(st)
+                if len(beam) == 4:
+                    break
     return out
 
 
@@ -895,14 +925,26 @@ def _refiner_orfs(seq_s, pos, lo, hi, chain, strand, L, res, stops,
     via annotate._exon_frames, so a mis-phased join loses support)."""
     n = len(seq_s)
     by_stop = {}
+    # next in-frame stop codon per start position, O(n) backwards per
+    # reading frame. The scan advances t by 1 across ALL three frames,
+    # so a start with no downstream stop must skip (continue), never
+    # break -- the old `break` aborted the whole locus the first time
+    # any frame ran out of stops, silently dropping every later gene.
+    next_stop = [-1] * n
+    for f in range(3):
+        last = -1
+        # largest codon start <= n - 3 with index % 3 == f
+        end_i = n - 3 - ((n - 3 - f) % 3)
+        for i in range(end_i, -1, -3):
+            if seq_s[i:i + 3] in stops:
+                last = i
+            next_stop[i] = last
     for t in range(n - 2):
         if seq_s[t:t + 3] not in starts:
             continue
-        u = t + 3
-        while u + 3 <= n and seq_s[u:u + 3] not in stops:
-            u += 3
-        if u + 3 > n:
-            break  # no stop downstream for this or any later start
+        u = next_stop[t + 3] if t + 3 <= n - 3 else -1
+        if u < 0:
+            continue
         a_t, b_t = t, u + 3            # CDS occupies [a_t, b_t) tx
         a, bnd = pos[a_t], pos[b_t - 1] + 1
         if b_t - a_t < min_cds_len or a >= hi or bnd <= lo:
@@ -967,7 +1009,12 @@ def _refiner_orfs(seq_s, pos, lo, hi, chain, strand, L, res, stops,
         g["body"] = max(0.0, cds_ll + frame_sup + 0.5 * phase_sup)
         g["n_hint_introns"] = n_hint
         g["strand_share"] = share
-        g["score"] = ((cds_ll + frame_sup) * math.log1p(cds_len)
+        # when the v2 phase head is available its base-exact posterior
+        # dominates the coarse 50-bp Stage-1 frame vote (DEC_W_FRAME
+        # keeps a small prior so phase-flat regions still see it)
+        eff_frame = (DEC_W_FRAME * frame_sup + phase_sup
+                     if pp is not None else frame_sup)
+        g["score"] = ((cds_ll + eff_frame) * math.log1p(cds_len)
                       + math.log(max(float(p_start[a]), 1e-6))
                       + math.log(max(float(p_stop[pos[b_t - 3]]), 1e-6))
                       + 2.0 * (step_start + step_stop)

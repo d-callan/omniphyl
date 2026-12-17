@@ -244,6 +244,25 @@ def test_gcode():
                              "GCT": 900, "TGA": 60}),
                     3460)
     check("ciliate TAA/TAG-sense -> code 6", g == 6, str(g))
+    # code 12 is CTG-clade only: S. cerevisiae lineage names all
+    # contain 'saccharomyc' but it is standard code 1
+    g = infer_gcode({"domain": "Eukaryota",
+                     "class": "Saccharomycetes",
+                     "order": "Saccharomycetales",
+                     "family": "Saccharomycetaceae",
+                     "genus": "Saccharomyces",
+                     "species": "Saccharomyces cerevisiae"},
+                    "nuclear_or_chrom", Counter(), 0)
+    check("saccharomyces -> code 1", g == 1, str(g))
+    g = infer_gcode({"domain": "Eukaryota",
+                     "family": "Debaryomycetaceae",
+                     "genus": "Candida"},
+                    "nuclear_or_chrom", Counter(), 0)
+    check("candida -> code 12", g == 12, str(g))
+    g = infer_gcode({"domain": "Eukaryota",
+                     "genus": "Debaryomyces"},
+                    "nuclear_or_chrom", Counter(), 0)
+    check("debaryomyces -> code 12", g == 12, str(g))
 
     # --- decode through an alt stop set -------------------------------
     # ORF: ATG @30 ... TGA @90 (sense under code 2) ... TAA @240
