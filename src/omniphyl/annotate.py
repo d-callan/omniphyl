@@ -98,21 +98,31 @@ def _gcode_stops(gcode: int) -> set:
 
 
 def _scan_codon_counts(seq: str, res: ContigResult) -> tuple:
-    """(Counter of in-frame ACGT triplets, total) over bins where the
-    fused tracks are confidently coding (p_coding > 0.8).
+    """(Counter of in-frame ACGT triplets, total) over INTERIOR bins of
+    each maximal run of confidently-coding bins (p_coding > 0.8).
 
-    The terminal stop of every gene lives INSIDE its last coding bin,
-    so a standard-code contig shows roughly equal counts of TAA/TAG/TGA
-    at terminal-stop rate -- under the LLR below that cancels out; only
-    a genuinely reassigned codon (present at sense-codon rate) can push
-    a candidate code positive.
+    The LLR model treats every observed stop-in-code-1 triplet as sense
+    evidence for the candidate code. But the terminal stop of every
+    gene lives inside the run's boundary bins (the coding track ends
+    at the gene), at ~N_genes/3 per triplet -- orders of magnitude
+    above the eps the 'stop' hypothesis assigns. Counting those bins
+    therefore hands any reassigned code a huge fake +gain *
+    n_terminal_stops signal (code 6 wins euks, 4/25 win bacteria).
+    Skipping the first and last bin of each run excludes terminal
+    stops on both strands; a genuinely reassigned codon is still
+    present at sense-codon rate throughout the interior.
     """
     B = res.bin_width
     counts: Counter = Counter()
     total = 0
     gstar = res.p_frame[:, :6].argmax(1)
+    conf = res.p_coding > 0.8
     for b in range(res.n_bins):
-        if res.p_coding[b] <= 0.8:
+        # interior bins only: boundary bins of a confident run hold
+        # terminal stops (left edge for minus-strand genes, right edge
+        # for plus) -- counting them fabricates reassignment evidence
+        if (not conf[b] or b == 0 or b == res.n_bins - 1
+                or not conf[b - 1] or not conf[b + 1]):
             continue
         g = int(gstar[b])
         off = g if g < 3 else g - 3

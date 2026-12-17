@@ -43,7 +43,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from eval_genes import parse_cds, _merge, _overlap_len
 from omniphyl.annotate import (_exon_bounds, STOPS, STARTS,
-                               _gcode_stops)
+                               _gcode_stops, _scan_codon_counts,
+                               infer_gcode)
 from omniphyl.encode import GCODE_STARTS
 from omniphyl.io import revcomp
 from omniphyl.refiner import load_refiner, decode_with_refiner
@@ -249,7 +250,14 @@ def main():
             continue
         if ref is not None:
             dom = (r.taxon.names.get("domain") if r.taxon else None)
-            c_gcode = getattr(r, "gcode", None) or gcode
+            # re-derive the code from the res' own tracks (production
+            # Step 4b) -- cached res.gcode may predate the
+            # interior-bin fix and carry a misassigned code
+            c_counts, c_total = _scan_codon_counts(
+                seqs[r.contig], r)
+            c_gcode = infer_gcode(
+                r.taxon.names if r.taxon else {},
+                getattr(r, "replicon", None), c_counts, c_total)
             c_stops = (_gcode_stops(c_gcode) if c_gcode != gcode
                        else stops)
             prok = dom in ("Bacteria", "Archaea", "Viruses")

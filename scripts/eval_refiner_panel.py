@@ -42,7 +42,8 @@ from eval_genes import (parse_cds, _merge, _overlap_len,  # noqa: E402
                         _metrics)
 from eval_errors import classify_contig, summarize     # noqa: E402
 from omniphyl.annotate import (STOPS, STARTS,           # noqa: E402
-                               _gcode_stops)
+                               _gcode_stops, _scan_codon_counts,
+                               infer_gcode)
 from omniphyl.encode import GCODE_STARTS               # noqa: E402
 from omniphyl.refiner import (load_refiner, refiner_tracks,  # noqa: E402
                               decode_with_refiner,
@@ -204,8 +205,17 @@ def main():
         seq = pkl["contig_seqs"][res.contig]
         seq_u = seq.upper()
         L = len(seq_u)
-        c_gcode = (args.gcode or getattr(res, "gcode", None)
-                   or pkl.get("gcode", 1))
+        # re-derive the per-contig code the way run_annotate does
+        # (LLR over the res' own coding/frame tracks): res.gcode in
+        # older pkls may carry a misassigned code from the pre-fix
+        # boundary-bin stop scan, which would silently decode under
+        # the wrong stop set.
+        c_counts, c_total = _scan_codon_counts(seq_u, res)
+        c_gcode = (args.gcode
+                   or infer_gcode(res.taxon.names if res.taxon
+                                  else {},
+                                  getattr(res, "replicon", None),
+                                  c_counts, c_total))
         c_stops = _gcode_stops(c_gcode)
         dom = (res.taxon.names.get("domain")
                if getattr(res, "taxon", None) else None)

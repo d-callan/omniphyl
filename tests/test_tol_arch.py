@@ -34,7 +34,8 @@ from omniphyl.encode import (  # noqa: E402
     AA_ALPHA, build_cell_lut)
 from omniphyl.model import (  # noqa: E402
     OmniPhyl, OmniPhylPredictor, GAP_SENTINEL)
-from omniphyl.annotate import infer_gcode  # noqa: E402
+from omniphyl.annotate import (  # noqa: E402
+    infer_gcode, _scan_codon_counts, ContigResult)
 from omniphyl.profile import (  # noqa: E402
     _kmer_ids, _kmer_base_entropy, _host_masked, cluster_reads,
     KMER_MIN_ENTROPY, MIN_FREQ_CAP)
@@ -263,6 +264,39 @@ def test_gcode():
                      "genus": "Debaryomyces"},
                     "nuclear_or_chrom", Counter(), 0)
     check("debaryomyces -> code 12", g == 12, str(g))
+
+    # --- interior-bin codon scan --------------------------------------
+    # terminal stops live in the BOUNDARY bins of a confident-coding
+    # run; counting them fabricates +LLR for any code reassigning them
+    # (gain * n_terminal crushes the prior -> every panel decoded
+    # under code 6/4/25 in stale res.pkls). The scan must only count
+    # interior bins; a genuinely reassigned codon is still observed at
+    # sense rate there.
+    B, nb = 9, 12
+    p_coding = np.zeros(nb)
+    p_coding[3:10] = 0.9                 # confident run = bins 3..9
+    p_frame = np.zeros((nb, 8))
+    p_frame[3:10, 0] = 1.0               # active frame +0
+    res = ContigResult(
+        contig="c", length=nb * B, n_bins=nb, bin_width=B,
+        p_region=np.zeros((nb, 4)), p_frame=p_frame,
+        b_tracks=np.zeros((nb, 4)),
+        p_boundary=np.zeros(nb), p_coding=p_coding,
+        dtilde=np.zeros(nb), e_lex=np.zeros(nb))
+    seq = list("GCT" * (nb * 3))
+    for b in (3, 9):                     # run boundary bins: TAA TAG TGA
+        seq[b * B:(b + 1) * B] = "TAATAGTGA"
+    seq = "".join(seq)
+    counts, total = _scan_codon_counts(seq, res)
+    check("boundary stops excluded",
+          counts["TAA"] + counts["TAG"] + counts["TGA"] == 0,
+          str(counts))
+    check("interior codons counted (5 bins x 3)", total == 15,
+          str(total))
+    for b in (4, 5, 6):                  # TGA at sense rate, interior
+        seq = seq[:b * B] + "TGATGATGA" + seq[(b + 1) * B:]
+    counts2, _ = _scan_codon_counts(seq, res)
+    check("interior TGA retained", counts2["TGA"] == 9, str(counts2))
 
     # --- decode through an alt stop set -------------------------------
     # ORF: ATG @30 ... TGA @90 (sense under code 2) ... TAA @240
