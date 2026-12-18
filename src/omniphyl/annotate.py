@@ -18,7 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .encode import STOPS, STARTS, GCODE_STOPS, GCODE_STARTS
+from .encode import (STOPS, STARTS, GCODE_STOPS, GCODE_STARTS,
+                     GCODE_LUTS, _CODON_STRS)
 from .io import (ContigEvidence, iter_sequences, load_lexicmap_evidence,
                  revcomp, write_gff3)
 from .model import (BatchPredictions, OmniPhylPredictor, RANKS,
@@ -152,23 +153,53 @@ def _scan_codon_counts(seq: str, res: ContigResult) -> tuple:
     return counts, total
 
 
-def _gcode_llr(counts: Counter, g: int) -> float:
+def _binom_llr(obs: int, n: int, p1: float, p0: float) -> float:
+    """log-likelihood ratio of binomial rate p1 vs p0 for obs of n."""
+    return (obs * math.log(p1 / p0)
+            + (n - obs) * math.log((1 - p1) / (1 - p0)))
+
+
+def _sense_freq(counts: Counter, total: int, codon: str, g: int) -> float:
+    """Expected frequency of `codon` if it is sense under code g: the
+    empirical frequency of its most-used synonymous codon in this
+    contig's own data (excluding the codon itself so the evidence is
+    independent). Max-not-mean keeps skewed codon usage from
+    understating the expectation, i.e. stays generous to the 'sense'
+    hypothesis. 1e-4 = the stop-rate eps: no synonym evidence means no
+    evidence either way.
+    """
+    lut = GCODE_LUTS[g]
+    aa = lut[_CODON_STRS.index(codon)]
+    n = max(total, 1)
+    syn = (counts[_CODON_STRS[i]] for i, a in enumerate(lut)
+           if a == aa and _CODON_STRS[i] != codon)
+    return max(max(syn, default=0) / n, 1e-4)
+
+
+def _gcode_llr(counts: Counter, total: int, g: int) -> float:
     """LLR of genetic code g vs code 1 from stop-codon evidence.
 
-    Model: an in-frame triplet inside confident coding material is a
-    sense codon at ~1/61 under 'sense' and eps=1e-4 under 'stop'. For
-    every codon the candidate reassigns (stop in 1, sense in g) each
-    observation adds log((1/61)/eps); for every codon that is a stop
-    ONLY under g, each observation subtracts the same. Codons identical
-    under both codes cancel. Driven entirely by GCODE_STOPS so new
-    codes need no bespoke logic.
+    A reassigned triplet (stop in code 1, sense in g) supports code g
+    only if it occurs at sense-codon frequency, estimated per contig
+    from its synonymous codons under g (TAA -> Gln is judged against
+    this contig's CAA/CAG usage). The comparison is two-sided: rare
+    interior observations (track bleed-through, dual-strand edge bins)
+    sit far below the sense rate and count AGAINST the reassignment,
+    rather than each stacking a one-sided +gain that any noisy contig
+    eventually accrues. Codons that are stops only under g are scored
+    symmetrically against their code-1 synonyms. Driven entirely by
+    GCODE_STOPS / GCODE_LUTS so new tables need no bespoke logic.
     """
-    gain = math.log((1.0 / 61) / 1e-4)
+    eps = 1e-4
     s1, sg = GCODE_STOPS[1], GCODE_STOPS[g]
-    reassigned = s1 - sg          # stop in 1, sense in g -> +gain each
-    extra = sg - s1               # sense in 1, stop in g -> -gain each
-    return gain * (sum(counts.get(c, 0) for c in reassigned)
-                   - sum(counts.get(c, 0) for c in extra))
+    llr = 0.0
+    for c in s1 - sg:                # stop in 1 -> sense expected in g
+        llr += _binom_llr(counts.get(c, 0), total,
+                          _sense_freq(counts, total, c, g), eps)
+    for c in sg - s1:                # sense in 1 -> stop expected in g
+        llr += _binom_llr(counts.get(c, 0), total,
+                          eps, _sense_freq(counts, total, c, 1))
+    return llr
 
 
 def _gcode_prior(taxon_names: dict, replicon: str) -> dict:
@@ -250,7 +281,7 @@ def infer_gcode(taxon_names: dict, replicon: str,
     prior = _gcode_prior(taxon_names, replicon)
     best, best_v = 1, 0.0
     for g in STOP_REASSIGNED:
-        v = _gcode_llr(counts, g) + prior.get(g, -3.0)
+        v = _gcode_llr(counts, total, g) + prior.get(g, -3.0)
         if v > best_v:
             best, best_v = g, v
     if best != 1:
