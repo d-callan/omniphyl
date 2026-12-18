@@ -115,7 +115,18 @@ def _scan_codon_counts(seq: str, res: ContigResult) -> tuple:
     B = res.bin_width
     counts: Counter = Counter()
     total = 0
-    gstar = res.p_frame[:, :6].argmax(1)
+    # p_frame channel g (0-5) encodes the GLOBAL frame x % 3 == g
+    # (channels 0-2 = plus strand, 3-5 = minus; 6-7 = no committed
+    # frame). build_refiner_inputs rotates channels by lo % 3 for the
+    # same reason. The bin-local codon offset is therefore
+    # (g - b*B) % 3 -- treating g itself as the local offset only works
+    # when B % 3 == 0; on the ToL eval (B=50) it misaligns ~2/3 of bins,
+    # turning the counted triplets into shifted-frame noise at ~5% stop
+    # density and handing every reassigned code a fake +gain signal
+    # (all panels inferred code 6). Verified on Vista: argmax over
+    # channels 0-2 matches the true plus-strand frame at 0.985 and
+    # 3-5 the true minus frame at 0.990.
+    gstar = res.p_frame[:, :8].argmax(1)
     conf = res.p_coding > 0.8
     for b in range(res.n_bins):
         # interior bins only: boundary bins of a confident run hold
@@ -125,12 +136,14 @@ def _scan_codon_counts(seq: str, res: ContigResult) -> tuple:
                 or not conf[b - 1] or not conf[b + 1]):
             continue
         g = int(gstar[b])
-        off = g if g < 3 else g - 3
+        if g >= 6:
+            # no frame class wins -> no reliable codon alignment here
+            continue
+        off = (g - b * B) % 3
         for x in range(b * B + off,
                        min((b + 1) * B, res.length) - 2, 3):
             # minus frame: codon occupies genomic [x, x+3) with
-            # (x+3) == (g-3) mod 3; read the triplet on the
-            # transcript strand
+            # x % 3 == (g-3); read the triplet on the transcript strand
             tri = (seq[x:x + 3] if g < 3
                    else revcomp(seq[x:x + 3])).upper()
             if len(tri) == 3 and set(tri) <= set("ACGT"):

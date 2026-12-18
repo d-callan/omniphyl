@@ -298,6 +298,30 @@ def test_gcode():
     counts2, _ = _scan_codon_counts(seq, res)
     check("interior TGA retained", counts2["TGA"] == 9, str(counts2))
 
+    # --- global-frame convention --------------------------------------
+    # p_frame channel g encodes the GLOBAL frame x % 3 == g, so the
+    # bin-local codon offset is (g - b*B) % 3. Using g directly only
+    # coincides when B % 3 == 0; on the eval (B=50) ~2/3 of bins read
+    # shifted-frame triplets -> ~5% spurious stops -> every contig
+    # inferred a reassigned code (code 6). B=10 exercises it.
+    B2, nb2 = 10, 12
+    pf2 = np.zeros((nb2, 8))
+    pf2[3:10, 1] = 1.0                 # global frame 1 -> codon "AGC"
+    pc2 = np.zeros(nb2)
+    pc2[3:10] = 0.9
+    res2 = ContigResult(
+        contig="c", length=nb2 * B2, n_bins=nb2, bin_width=B2,
+        p_region=np.zeros((nb2, 4)), p_frame=pf2,
+        b_tracks=np.zeros((nb2, 4)),
+        p_boundary=np.zeros(nb2), p_coding=pc2,
+        dtilde=np.zeros(nb2), e_lex=np.zeros(nb2))
+    seq2 = "CAG" * (nb2 * B2 // 3)     # 120 nt; frames: CAG/AGC/GCA
+    counts3, total3 = _scan_codon_counts(seq2, res2)
+    check("global frame: only frame-1 codons counted",
+          set(counts3) == {"AGC"}, str(counts3))
+    check("global frame: interior bins 4..8, 3 codons each",
+          total3 == 15, str(total3))
+
     # --- decode through an alt stop set -------------------------------
     # ORF: ATG @30 ... TGA @90 (sense under code 2) ... TAA @240
     L = 400
