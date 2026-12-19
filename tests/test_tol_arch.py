@@ -245,6 +245,17 @@ def test_gcode():
                              "GCT": 900, "TGA": 60}),
                     3460)
     check("ciliate TAA/TAG-sense -> code 6", g == 6, str(g))
+    # same TAA/TAG sense-rate signal on an archaeal chromosome must
+    # NOT select code 6: contextual recoding (UAG->Pyl in methanogens,
+    # e.g. M. jannaschii) mimics reassignment but the ciliate-nuclear
+    # code is unattested on prokaryotic chromosomes -> lookup wins
+    g = infer_gcode({"domain": "Archaea", "phylum": "Euryarchaeota",
+                     "genus": "Methanocaldococcus"},
+                    "nuclear_or_chrom",
+                    Counter({"TAA": 900, "TAG": 700, "AAA": 900,
+                             "GCT": 900, "TGA": 60}),
+                    3460)
+    check("archaeal TAA/TAG-sense -> code 11", g == 11, str(g))
     # code 12 is CTG-clade only: S. cerevisiae lineage names all
     # contain 'saccharomyc' but it is standard code 1
     g = infer_gcode({"domain": "Eukaryota",

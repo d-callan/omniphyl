@@ -208,10 +208,15 @@ def _gcode_prior(taxon_names: dict, replicon: str) -> dict:
     Stop evidence alone cannot separate codes with identical stop sets
     (4 vs 25 both reassign only TGA; both bacterial). Priors break the
     tie toward the biologically attested host lineage; a strong LLR
-    still overrides them.
+    still overrides them -- EXCEPT codes that are unattested for the
+    clade/replicon, which get -inf. A finite penalty is not a safe
+    stand-in for exclusion: contextual recoding (e.g. UAG->Pyl in
+    methanogens) produces sense-rate stop signal strong enough to
+    swamp any finite prior (M. jannaschii scored llr6=+2690, decoding
+    an archaeal chromosome under the ciliate-nuclear code).
     """
     names = " ".join(n.lower() for n in taxon_names.values())
-    p = {g: -3.0 for g in STOP_REASSIGNED}
+    p = {g: -math.inf for g in STOP_REASSIGNED}
     if replicon == "mitochondrion":
         # metazoan mt codes: chordates -> 2, other metazoa -> 5;
         # protist/algal mito occasionally use 4, never 6/25 here
@@ -223,14 +228,20 @@ def _gcode_prior(taxon_names: dict, replicon: str) -> dict:
         p[4] = p[25] = -1.0
     elif "bacteria" in names or "archaea" in names:
         # Mollicutes -> 4, SR1/Gracilibacteria -> 25; absent lineage
-        # detail, 25 is the generic bacterial TGA code
+        # detail, 25 is the generic bacterial TGA code. 2/5/6 are
+        # mt/ciliate-nuclear codes and are unattested on prokaryotic
+        # chromosomes, so they are excluded outright.
         p[4] = (-0.5 if any(k in names for k in
                             ("mollicutes", "mycoplasma", "spiroplasma"))
                 else -1.5)
         p[25] = -1.0
     else:
         # eukaryotic nuclear (and unknown-taxonomy contigs): ciliate
-        # nuclear code 4 / 6 are the only attested reassignments
+        # nuclear code 4 / 6 are the only attested reassignments.
+        # Unknown-taxonomy contigs land here too, so the bacterial/mt
+        # codes stay reachable at a penalty rather than excluded --
+        # positive clade evidence is required for hard exclusion.
+        p[2] = p[5] = p[25] = -3.0
         p[4] = p[6] = -0.5
     return p
 
