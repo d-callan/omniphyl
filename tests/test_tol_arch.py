@@ -228,11 +228,40 @@ def test_gcode():
 
     # --- per-contig inference ----------------------------------------
     # chrM in a chordate assembly: TGA at sense-codon rate -> code 2
-    mt_counts = Counter({"TGA": 2600, "AAA": 500, "GCT": 500,
-                         "CGT": 400})
+    # (TGG present so the Trp synonym estimate is real)
+    mt_counts = Counter({"TGA": 2600, "TGG": 400, "AAA": 500,
+                         "GCT": 500, "CGT": 400})
     g = infer_gcode({"domain": "Eukaryota", "phylum": "Chordata"},
                     "mitochondrion", mt_counts, sum(mt_counts.values()))
     check("chrM -> code 2", g == 2, str(g))
+    # mycoplasma: TGA genuinely at Trp rate and well above the
+    # TAA/TAG stop floor -> code 4 (guards against over-rejecting
+    # real reassignments)
+    g = infer_gcode({"domain": "Bacteria", "genus": "Mycoplasma"},
+                    "nuclear_or_chrom",
+                    Counter({"TAA": 30, "TAG": 20, "TGA": 659,
+                             "TGG": 426, "AAA": 400, "GCT": 400}),
+                    1935)
+    check("mycoplasma TGA-sense -> code 4", g == 4, str(g))
+    # tier1c FPs: in-frame TGA at the same rate as the still-stop
+    # codons is stop-floor bleed (overlap/readthrough), not sense --
+    # a vertebrate nuclear contig must not call 4/25
+    g = infer_gcode({"domain": "Eukaryota", "genus": "Anolis"},
+                    "nuclear_or_chrom",
+                    Counter({"TAA": 37, "TAG": 30, "TGA": 63,
+                             "TGG": 256, "GGT": 200, "AAA": 400,
+                             "GCT": 400}),
+                    1386)
+    check("TGA at stop floor -> code 1", g == 1, str(g))
+    # nematode-style AGR depletion is codon bias, not vertebrate-mito
+    # code 2: a rare sense codon counts against, never for
+    g = infer_gcode({"domain": "Eukaryota", "phylum": "Nematoda",
+                     "genus": "Caenorhabditis"},
+                    "nuclear_or_chrom",
+                    Counter({"TAA": 1, "TAG": 1, "TGA": 1, "TGG": 600,
+                             "CGT": 400, "AAA": 400}),
+                    1403)
+    check("AGR-depleted nematode -> code 1", g == 1, str(g))
     g = infer_gcode({"domain": "Eukaryota"}, "plastid",
                     Counter(), 0)
     check("plastid -> code 11", g == 11, str(g))

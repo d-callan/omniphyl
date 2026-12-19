@@ -179,26 +179,32 @@ def _sense_freq(counts: Counter, total: int, codon: str, g: int) -> float:
 def _gcode_llr(counts: Counter, total: int, g: int) -> float:
     """LLR of genetic code g vs code 1 from stop-codon evidence.
 
-    A reassigned triplet (stop in code 1, sense in g) supports code g
-    only if it occurs at sense-codon frequency, estimated per contig
-    from its synonymous codons under g (TAA -> Gln is judged against
-    this contig's CAA/CAG usage). The comparison is two-sided: rare
-    interior observations (track bleed-through, dual-strand edge bins)
-    sit far below the sense rate and count AGAINST the reassignment,
-    rather than each stacking a one-sided +gain that any noisy contig
-    eventually accrues. Codons that are stops only under g are scored
-    symmetrically against their code-1 synonyms. Driven entirely by
+    A codon reassigned to sense (stop in 1, sense in g) supports g
+    only if its in-frame rate beats this contig's own STOP FLOOR: the
+    empirical rate of the codons that stay stops under g. Real contigs
+    leak genuine stops into coding regions (opposite-strand genes,
+    readthrough, track bleed) at ~0.1-0.5%, orders above any fixed
+    eps; a fixed-eps null therefore credited every leaky contig (TGA
+    counts identical to TAA/TAG counts still called 4/25 on moss,
+    anole, elegans). A sense codon reassigned to stop under g can only
+    argue AGAINST (obs at synonymous rate -> negative): rarity alone
+    is equally explained by ordinary codon bias, so it must never
+    count FOR a code (AGR-depleted C. briggsae chromosomes called the
+    vertebrate-mito code 2 on that credit alone). Driven entirely by
     GCODE_STOPS / GCODE_LUTS so new tables need no bespoke logic.
     """
     eps = 1e-4
     s1, sg = GCODE_STOPS[1], GCODE_STOPS[g]
+    kept = s1 & sg
+    floor = max(sum(counts.get(c, 0) for c in kept)
+                / (len(kept) * max(total, 1)), eps) if kept else eps
     llr = 0.0
     for c in s1 - sg:                # stop in 1 -> sense expected in g
         llr += _binom_llr(counts.get(c, 0), total,
-                          _sense_freq(counts, total, c, g), eps)
+                          _sense_freq(counts, total, c, g), floor)
     for c in sg - s1:                # sense in 1 -> stop expected in g
-        llr += _binom_llr(counts.get(c, 0), total,
-                          eps, _sense_freq(counts, total, c, 1))
+        llr += min(0.0, _binom_llr(counts.get(c, 0), total, floor,
+                                 _sense_freq(counts, total, c, 1)))
     return llr
 
 
