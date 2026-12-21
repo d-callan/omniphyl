@@ -323,6 +323,16 @@ def main():
                  + p_state[:, ST_DUAL]) >= 0.5
         tp = int((raw_p & ref_mask).sum())
         raw_f1 = 2 * tp / max(1, int(ref_mask.sum()) + int(raw_p.sum()))
+        # Stage-1 baseline: expand the binned p_coding track to base
+        # level and score against the same mask. The comparison
+        # s1 -> refiner -> decoded attributes failure to base model,
+        # refiner, or decoder respectively.
+        Bw = res.bin_width
+        s1_base = np.repeat(res.p_coding, Bw)[:L] >= 0.5
+        if len(s1_base) < L:
+            s1_base = np.pad(s1_base, (0, L - len(s1_base)))
+        tp1 = int((s1_base & ref_mask).sum())
+        s1_f1 = 2 * tp1 / max(1, int(ref_mask.sum()) + int(s1_base.sum()))
         sites = _site_peak_stats(p_site, rows_canon, L)
         true_intr = _true_introns(rows_canon, L, seq_u)
         n_ti = len(true_intr)
@@ -332,7 +342,8 @@ def main():
         print(f"\n================ {name} ({res.contig}, L={L:,}, euk={euk}, "
               f"gc={c_gcode}, phy={phy}, max_int={max_intron}) "
               f"[nn={t_nn:.1f}s] ================", flush=True)
-        print(f"  RAW p_state nucF1={raw_f1:.4f} | RAW sites={sites}", flush=True)
+        print(f"  CASCADE stage1_p_coding nucF1={s1_f1:.4f} -> "
+              f"refiner RAW nucF1={raw_f1:.4f} | RAW sites={sites}", flush=True)
 
         for cname, cfg in configs:
             t1 = time.time()
