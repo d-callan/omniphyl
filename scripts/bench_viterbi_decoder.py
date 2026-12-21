@@ -224,8 +224,21 @@ def _boundary_summary(seq_u, p_site, ref_rows, genes):
 
 SWEEP_CONFIGS = [
     ("prod_default", {}),
-    ("w_site_12", dict(w_site=12.0, pen_gene=-40.0, pen_intron=-20.0)),
-    ("w_site_20", dict(w_site=20.0, pen_gene=-55.0, pen_intron=-30.0)),
+    # Operon-overlap constraint axis: most genuine prokaryotic overlaps
+    # are 1-4 bp (ATGA/TAATG); 60 bp tolerance lets start extension into
+    # the upstream operon gene chain freely (median upstream extension
+    # in B. subtilis is only ~9 nt but the allowance enables it).
+    ("ov15", dict(max_prok_ov=15)),
+    ("ov4", dict(max_prok_ov=4)),
+    # Phase-evidence axis: upstream extension into a different-frame
+    # neighbor should incur a phase mismatch cost; w_phase=0.5 may be
+    # too weak relative to the exon-body reward.
+    ("wphase1.5", dict(w_phase=1.5)),
+    ("wphase3", dict(w_phase=3.0)),
+    # Start-site evidence axis.
+    ("wsite20", dict(w_site=20.0)),
+    # Combined priors if single axes are insufficient.
+    ("ov15_wph1.5", dict(max_prok_ov=15, w_phase=1.5)),
 ]
 
 
