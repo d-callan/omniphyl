@@ -217,11 +217,9 @@ def _start_and_split_diag(seq_u, L, p_site, p_phase, ref_rows, genes):
     }
 
 
-def _intron_funnel(seq_u, L, p_state, p_site, p_phase, res, ref_rows,
-                   final_genes, stops, starts, euk):
-    """Trace every canonical true intron through each decoder stage."""
-    if not euk:
-        return {}
+def _decode_and_funnel(seq_u, L, p_state, p_site, p_phase, res, ref_rows,
+                       stops, starts, euk):
+    """Single-pass decode + canonical intron death funnel (avoids decoding twice)."""
     by_tx = {}
     for tx, st, iv in ref_rows:
         by_tx.setdefault((tx, st), []).append(iv)
@@ -239,15 +237,6 @@ def _intron_funnel(seq_u, L, p_state, p_site, p_phase, res, ref_rows,
         if ch:
             true_tx_chains[st].append(tuple(sorted(ch)))
 
-    final_by_strand = {"+": set(), "-": set()}
-    for g in final_genes:
-        st = g["strand"]
-        for d, a in g.get("introns", []):
-            if st == "+":
-                final_by_strand["+"].add((d, a))
-            else:
-                final_by_strand["-"].add((L - a, L - d))
-
     max_intron = clade_max_intron(res)
     min_intron = 35
     site_thr = 0.05
@@ -259,10 +248,11 @@ def _intron_funnel(seq_u, L, p_state, p_site, p_phase, res, ref_rows,
     locus_sizes = []
     chain_neg_prior = 0
 
+    all_genes = []
+    strand_locus_info = {}
+    strand_arrays = {}
+
     for strand in ("+", "-"):
-        truth = true_by_strand[strand]
-        if not truth:
-            continue
         if strand == "+":
             s_seq = seq_u
             p_cds = p_state[:, ST_CDS_P] + p_state[:, ST_DUAL]
@@ -284,37 +274,72 @@ def _intron_funnel(seq_u, L, p_state, p_site, p_phase, res, ref_rows,
         p_bg = 1.0 - p_cds
         loci = _refiner_loci(p_cds, p_int, 0.45, L, bridge=max_intron)
 
-        # Precompute per-locus candidates, chains, locus-level ORFs
         locus_info = []
         for lo, hi in loci:
-            cands = _refiner_intron_candidates(
+            cands = (_refiner_intron_candidates(
                 s_seq, lo, hi, min_intron, max_intron, p_don, p_acc,
-                p_int, p_cds, (), site_thr)
+                p_int, p_cds, (), site_thr) if euk else [])
             chains = _refiner_intron_chains(
                 cands, iprior, s_seq=s_seq, lo=lo, hi=hi, stops=stops)
             intron_ll = {(d, a): ll for ll, d, a in cands}
             orf_iv_all = set()
-            orf_iv_win = {}
+            loc_genes = {}
             for ch in chains:
                 seq_s, pos = _spliced(s_seq, lo, hi, ch)
                 for g in _refiner_orfs(
                         seq_s, pos, lo, hi, ch, strand, L, res, stops,
                         90, s_seq, p_cds, p_int, p_other, p_bg,
                         p_start, p_stop, [], intron_ll, starts, pp=pp):
+                    if euk:
+                        ivs_s = (g["introns"] if strand == "+"
+                                 else [(L - a, L - d) for d, a in g["introns"]])
+                        for iv in ivs_s:
+                            orf_iv_all.add(iv)
+                    se = g["end"] if strand == "+" else g["start"]
+                    if se not in loc_genes or g["score"] > loc_genes[se]["score"]:
+                        loc_genes[se] = g
+            all_genes.extend(loc_genes.values())
+            if euk:
+                win_ivs = set()
+                for g in loc_genes.values():
                     ivs_s = (g["introns"] if strand == "+"
                              else [(L - a, L - d) for d, a in g["introns"]])
-                    for iv in ivs_s:
-                        orf_iv_all.add(iv)
-                    se = g["end"] if strand == "+" else g["start"]
-                    if se not in orf_iv_win or g["score"] > orf_iv_win[se][0]:
-                        orf_iv_win[se] = (g["score"], set(ivs_s))
-            win_ivs = set().union(*(s for _, s in orf_iv_win.values())) \
-                if orf_iv_win else set()
-            chain_ivs = {iv for ch in chains for iv in ch}
-            multi_ivs = {iv for ch in chains if len(ch) >= 2 for iv in ch}
-            chain_sets = [set(ch) for ch in chains]
-            locus_info.append((lo, hi, intron_ll, chain_ivs, multi_ivs,
-                               chain_sets, orf_iv_all, win_ivs))
+                    win_ivs.update(ivs_s)
+                chain_ivs = {iv for ch in chains for iv in ch}
+                multi_ivs = {iv for ch in chains if len(ch) >= 2 for iv in ch}
+                chain_sets = [set(ch) for ch in chains]
+                locus_info.append((lo, hi, intron_ll, chain_ivs, multi_ivs,
+                                   chain_sets, orf_iv_all, win_ivs))
+        if euk:
+            strand_locus_info[strand] = locus_info
+            strand_arrays[strand] = (s_seq, p_cds, p_int, p_don, p_acc)
+
+    seen, uniq = set(), []
+    for g in sorted(all_genes, key=lambda x: -x.get("score", 0.0)):
+        key = (g["start"], g["end"], g["strand"])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(g)
+    final_genes = sorted(_nonoverlap_select(uniq),
+                         key=lambda g: (g["start"], g["end"]))
+    if not euk:
+        return final_genes, {}
+
+    final_by_strand = {"+": set(), "-": set()}
+    for g in final_genes:
+        st = g["strand"]
+        for d, a in g.get("introns", []):
+            if st == "+":
+                final_by_strand["+"].add((d, a))
+            else:
+                final_by_strand["-"].add((L - a, L - d))
+
+    for strand in ("+", "-"):
+        truth = true_by_strand[strand]
+        if not truth:
+            continue
+        locus_info = strand_locus_info[strand]
+        s_seq, p_cds, p_int, p_don, p_acc = strand_arrays[strand]
 
         # Gene-level: for multi-intron genes whose introns are ALL in intron_ll,
         # does ANY proposed chain contain the full true intron set?
@@ -425,7 +450,7 @@ def _intron_funnel(seq_u, L, p_state, p_site, p_phase, res, ref_rows,
             int(np.median(locus_sizes)),
             int(np.percentile(locus_sizes, 90))]
         out["drop3_neg_after_prior"] = chain_neg_prior
-    return out
+    return final_genes, out
 
 
 def main():
@@ -463,31 +488,33 @@ def main():
         starts = (GCODE_STARTS.get(c_gcode, STARTS)
                   if (prok or mt) else ("ATG",))
 
+        import time
+        t0 = time.time()
         p_state, p_site, p_phase = refiner_tracks(
-            ref, seq_u, res, gcode=c_gcode, device=args.device)
-        genes = decode_with_refiner(
-            ref, seq, res, stops=c_stops, euk=euk, gcode=c_gcode,
-            p_state=p_state, p_site=p_site, p_phase=p_phase,
-            starts=starts, device=args.device)
+            ref, seq_u, res, gcode=c_gcode, device=args.device, batch_size=32)
+        t1 = time.time()
+        genes, ifun = _decode_and_funnel(
+            seq_u, L, p_state, p_site, p_phase, res, rows_canon,
+            c_stops, starts, euk)
+        t2 = time.time()
 
         raw_nuc = _raw_state_nuc_f1(p_state, rows_all, L)
         f1_all = _nuc_exon_f1(rows_all, genes)
         f1_can = _nuc_exon_f1(rows_canon, genes)
         sites = _site_peak_stats(p_site, rows_canon, L)
         bs = _start_and_split_diag(seq_u, L, p_site, p_phase, rows_canon, genes)
-        ifun = _intron_funnel(seq_u, L, p_state, p_site, p_phase, res,
-                              rows_canon, genes, c_stops, starts, euk)
 
-        print(f"\n================ {name} ({res.contig}, L={L:,}, euk={euk}, gc={c_gcode}) ================")
-        print(f"  RAW p_state nucF1:  {raw_nuc['f1']:.4f} (sn={raw_nuc['sn']:.4f} sp={raw_nuc['sp']:.4f})")
+        print(f"\n================ {name} ({res.contig}, L={L:,}, euk={euk}, gc={c_gcode}) "
+              f"[nn={t1-t0:.1f}s dec={t2-t1:.1f}s] ================", flush=True)
+        print(f"  RAW p_state nucF1:  {raw_nuc['f1']:.4f} (sn={raw_nuc['sn']:.4f} sp={raw_nuc['sp']:.4f})", flush=True)
         print(f"  DECODED (all iso):  nucF1={f1_all['nucleotide']['f1']:.4f}  "
-              f"exonF1={f1_all['exon']['f1']:.4f} (sn={f1_all['exon']['sn']:.4f} sp={f1_all['exon']['sp']:.4f})")
+              f"exonF1={f1_all['exon']['f1']:.4f} (sn={f1_all['exon']['sn']:.4f} sp={f1_all['exon']['sp']:.4f})", flush=True)
         print(f"  DECODED (canon):    nucF1={f1_can['nucleotide']['f1']:.4f}  "
-              f"exonF1={f1_can['exon']['f1']:.4f} (sn={f1_can['exon']['sn']:.4f} sp={f1_can['exon']['sp']:.4f})")
-        print("  RAW site heads (canon):", sites)
-        print("  START & SPLIT diag (canon):", bs)
+              f"exonF1={f1_can['exon']['f1']:.4f} (sn={f1_can['exon']['sn']:.4f} sp={f1_can['exon']['sp']:.4f})", flush=True)
+        print("  RAW site heads (canon):", sites, flush=True)
+        print("  START & SPLIT diag (canon):", bs, flush=True)
         if ifun:
-            print("  INTRON funnel (canon):", ifun)
+            print("  INTRON funnel (canon):", ifun, flush=True)
 
 
 if __name__ == "__main__":
