@@ -17,7 +17,7 @@ ART=${ART:-$WORK/omniphyl-tol/artifacts}
 PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
 
 cd "$OMNIPHYL"
-mkdir -p "$ART/eval_report_v2"
+mkdir -p "$ART/eval_report_v3_vit"
 
 "$PY" scripts/eval_tol_suite.py \
   --stage1 "$TOL/runs/stage1_tol_v2/best.pt" \
@@ -27,7 +27,7 @@ mkdir -p "$ART/eval_report_v2"
   --fragments "$TOL/corpus_v1/screened/fragments_screened.fna" \
   --cache-dir "$TOL/cache" \
   --stage1-cache "$TOL/refiner_v2/stage1_cache" \
-  --outdir "$ART/eval_report_v2" \
+  --outdir "$ART/eval_report_v3_vit" \
   --workers 16
 
-echo "eval report -> $ART/eval_report_v2/{metrics.json,REPORT.md}"
+echo "eval report -> $ART/eval_report_v3_vit/{metrics.json,REPORT.md}"
