@@ -1215,6 +1215,58 @@ def test_annotate_e2e():
                   all(-1.0 <= v <= 1.0 for v in vals), vals[:3])
 
 
+def test_viterbi_decoder():
+    """Viterbi refiner decoder: prokaryotic ATGA operon overlap and
+    calibrated site-logit selection against upstream p_cds bleed."""
+    print("[viterbi decoder]")
+    from omniphyl.annotate import STOPS
+    from omniphyl.refiner import (decode_with_refiner,
+                                  ST_INTERGENIC, ST_CDS_P,
+                                  S_START_P, S_STOP_P)
+
+    # 4-bp ATGA operon overlap: gene1 [100,400) ends with TGA at 397..400,
+    # gene2 [396,699) starts with ATG at 396..399 (396..400 = ATGA).
+    L = 900
+    seq = list("C" * L)
+    seq[100:400] = list("ATG" + "GCT" * 97 + "GCA" + "TGA")
+    seq[396:699] = list("ATG" + "AGC" + "GCT" * 98 + "TAA")
+    seq_s = "".join(seq)
+    ps = np.zeros((L, 7), np.float32)
+    ps[:, ST_INTERGENIC] = 0.99
+    ps[100:699, ST_INTERGENIC] = 0.02
+    ps[100:699, ST_CDS_P] = 0.98
+    si = np.full((L, 8), 1e-4, np.float32)
+    si[100, S_START_P] = si[396, S_START_P] = 0.995
+    si[397, S_STOP_P] = si[696, S_STOP_P] = 0.999
+    res = _mk_result(L, 50)
+    gs = decode_with_refiner(None, seq_s, res, stops=STOPS,
+                             starts=("ATG", "GTG", "TTG"),
+                             euk=False, p_state=ps, p_site=si)
+    coords = [(g["start"], g["end"]) for g in gs]
+    check("prokaryotic ATGA operon overlap",
+          coords == [(100, 400), (396, 699)], coords)
+
+    # Upstream p_cds bleed (0.75 from STATE_W=1.5) with weak GTG decoy at 85
+    # vs true ATG at 100 (p_start=0.995)
+    seq2 = list("C" * L)
+    seq2[85:88] = list("GTG")
+    seq2[100:400] = list("ATG" + "GCT" * 98 + "TAA")
+    ps2 = np.zeros((L, 7), np.float32)
+    ps2[:, ST_INTERGENIC] = 0.99
+    ps2[85:100, ST_INTERGENIC], ps2[85:100, ST_CDS_P] = 0.25, 0.75
+    ps2[100:400, ST_INTERGENIC], ps2[100:400, ST_CDS_P] = 0.02, 0.98
+    si2 = np.full((L, 8), 1e-4, np.float32)
+    si2[85, S_START_P] = 0.10
+    si2[100, S_START_P] = 0.995
+    si2[397, S_STOP_P] = 0.999
+    gs2 = decode_with_refiner(None, "".join(seq2), res, stops=STOPS,
+                              starts=("ATG", "GTG", "TTG"),
+                              euk=False, p_state=ps2, p_site=si2)
+    coords2 = [(g["start"], g["end"]) for g in gs2]
+    check("calibrated logit beats upstream p_cds bleed",
+          coords2 == [(100, 400)], coords2)
+
+
 def main():
     fns = [test_io, test_frame, test_reconcile, test_pood_tau,
            test_cluster, test_feature_encoder,
@@ -1231,7 +1283,8 @@ def main():
            test_fuse_region_fallback, test_apply_ablate,
            test_decode_stop_rescue_multi_intron,
            test_coarse_tracks, test_refiner, test_refiner_v2,
-           test_refiner_decoder_tier1, test_annotate_e2e]
+           test_refiner_decoder_tier1, test_viterbi_decoder,
+           test_annotate_e2e]
     for f in fns:
         f()
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")

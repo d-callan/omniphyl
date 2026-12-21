@@ -11,6 +11,8 @@ Spec: docs/neural-refiner-plan.md.
 """
 from __future__ import annotations
 
+import bisect
+import heapq
 import math
 from bisect import bisect_right
 from pathlib import Path
@@ -74,6 +76,23 @@ DEC_BRIDGE_PINT = 0.15   # mean intron posterior over a locus gap that
                          # gene into two loci otherwise)
 DEC_W_FRAME = 0.3        # Stage-1 p_frame weight in _refiner_orfs
                          # eff_frame when the v2 phase head is present
+
+# Exact Bayes unweighting for train_refiner.py training-loss priors:
+# STATE_W = [intergenic, CDS+, int+, CDS-, int-, rna, dual]
+# SITE_POS_WEIGHT = 12.0 in focal BCE (train_refiner.py:449).
+VIT_STATE_W = (1.0, 1.5, 2.5, 1.5, 2.5, 1.0, 2.0)
+VIT_SITE_POS_WEIGHT = 12.0
+VIT_EPS_STATE = 0.05
+VIT_EPS_SITE = 1e-3
+VIT_W_SITE = 15.0
+VIT_W_PHASE = 0.5
+VIT_PEN_GENE = -45.0
+VIT_PEN_INTRON = -25.0
+VIT_PEAK_RATIO = 0.75
+VIT_PEAK_RAD = 4
+VIT_ACTIVE_THR = 0.10
+VIT_MAX_PROK_OV = 60
+VIT_MAX_INTRON_CDS_BP = 300
 
 METAZOAN_PHYLA = frozenset({
     "chordata", "arthropoda", "nematoda", "mollusca", "annelida",
@@ -510,13 +529,37 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             p_phase = p_phase2
     if max_intron is None:
         max_intron = clade_max_intron(res)
+    p_st = _unweight_state(p_state)
     genes = []
     for strand in ("+", "-"):
-        genes += _refiner_decode_strand(
-            seq_u, L, p_state, p_site, res, strand, euk, stops,
-            min_cds_len, coding_threshold, min_intron, max_intron,
-            intron_hints, site_threshold, starts,
-            p_phase=p_phase)
+        if strand == "+":
+            s_seq = seq_u
+            p_cds = p_st[:, ST_CDS_P] + p_st[:, ST_DUAL]
+            p_int = p_st[:, ST_INT_P]
+            p_other = p_st[:, ST_CDS_M]
+            p_start, p_stop = p_site[:, S_START_P], p_site[:, S_STOP_P]
+            p_don, p_acc = p_site[:, S_DON_P], p_site[:, S_ACC_P]
+            hints = [iv[:2] for iv in intron_hints]
+            pp = p_phase[:, :3] if p_phase is not None else None
+        else:
+            s_seq = revcomp(seq_u)
+            p_cds = p_st[::-1, ST_CDS_M] + p_st[::-1, ST_DUAL]
+            p_int = p_st[::-1, ST_INT_M]
+            p_other = p_st[::-1, ST_CDS_P]
+            p_start = p_site[::-1, S_START_M]
+            p_stop = p_site[::-1, S_STOP_M]
+            p_don = p_site[::-1, S_DON_M]
+            p_acc = p_site[::-1, S_ACC_M]
+            hints = [(L - a, L - d) for d, a in
+                     (iv[:2] for iv in intron_hints)]
+            pp = p_phase[::-1, 3:] if p_phase is not None else None
+        genes += _viterbi_decode_strand(
+            s_seq, strand, L, p_cds, p_int, p_other,
+            p_start, p_stop, p_don, p_acc, pp,
+            euk=euk, stops=stops, starts=starts,
+            min_cds_len=min_cds_len,
+            min_intron=min_intron, max_intron=max_intron,
+            site_thr=site_threshold, hints=hints)
     seen, uniq = set(), []
     for g in sorted(genes, key=lambda x: -x.get("score", 0.0)):
         key = (g["start"], g["end"], g["strand"])
@@ -525,6 +568,381 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             uniq.append(g)
     uniq = _nonoverlap_select(uniq)
     return sorted(uniq, key=lambda g: (g["start"], g["end"]))
+
+
+def _unweight_state(p_state: np.ndarray) -> np.ndarray:
+    """Undo train_refiner STATE_W class-weight bias via Bayes' rule."""
+    sw = np.asarray(VIT_STATE_W, dtype=np.float32)
+    out = p_state / sw[None, :]
+    return out / (out.sum(axis=1, keepdims=True) + 1e-9)
+
+
+def _local_max_1d(arr: np.ndarray, rad: int) -> np.ndarray:
+    out = arr.copy()
+    L = len(arr)
+    for k in range(1, rad + 1):
+        if k >= L:
+            break
+        np.maximum(out[k:], arr[:-k], out=out[k:])
+        np.maximum(out[:-k], arr[k:], out=out[:-k])
+    return out
+
+
+def _active_window(mask: np.ndarray, rad: int = 64) -> np.ndarray:
+    """Exact O(L) dilation of boolean mask by +-rad bases via prefix sum."""
+    L = len(mask)
+    ps = np.empty(L + 1, dtype=np.int32)
+    ps[0] = 0
+    np.cumsum(mask.astype(np.int32), out=ps[1:])
+    idx = np.arange(L)
+    lo = np.maximum(0, idx - rad)
+    hi = np.minimum(L, idx + rad + 1)
+    return (ps[hi] - ps[lo]) > 0
+
+
+def _stop_positions_by_frame(b: np.ndarray, stops) -> list[list[int]]:
+    L = len(b)
+    if L < 3:
+        return [[], [], []]
+    b0, b1, b2 = b[:-2], b[1:-1], b[2:]
+    mask = np.zeros(L - 2, dtype=bool)
+    for st in stops:
+        sb = st.encode("ascii")
+        mask |= (b0 == sb[0]) & (b1 == sb[1]) & (b2 == sb[2])
+    pos = np.flatnonzero(mask)
+    return [pos[(pos % 3) == g].tolist() for g in range(3)]
+
+
+def _next_stop(stop_by_f: list[list[int]], c0: int, g: int) -> int:
+    arr = stop_by_f[g]
+    idx = bisect.bisect_left(arr, c0)
+    return arr[idx] if idx < len(arr) else -1
+
+
+def _site_ll(p: float, eps: float, log_pw: float) -> float:
+    pc = p if p > eps else eps
+    hi = 1.0 - eps
+    if pc > hi:
+        pc = hi
+    return math.log(pc / (1.0 - pc)) - log_pw
+
+
+def _viterbi_decode_strand(
+        s_seq: str, strand: str, L: int,
+        p_cds: np.ndarray, p_int: np.ndarray, p_other: np.ndarray,
+        p_start: np.ndarray, p_stop: np.ndarray,
+        p_don: np.ndarray, p_acc: np.ndarray,
+        pp: np.ndarray | None,
+        euk: bool, stops, starts,
+        min_cds_len: int = 90, min_exon: int = 3,
+        min_intron: int = 35, max_intron: int = 15000,
+        site_thr: float = 0.05,
+        peak_ratio: float = VIT_PEAK_RATIO, peak_rad: int = VIT_PEAK_RAD,
+        active_thr: float = VIT_ACTIVE_THR,
+        eps_state: float = VIT_EPS_STATE, eps_site: float = VIT_EPS_SITE,
+        site_pos_weight: float = VIT_SITE_POS_WEIGHT,
+        w_site: float = VIT_W_SITE, w_phase: float = VIT_W_PHASE,
+        pen_gene: float = VIT_PEN_GENE, pen_intron: float = VIT_PEN_INTRON,
+        max_prok_ov: int = VIT_MAX_PROK_OV,
+        max_intron_cds_bp: int = VIT_MAX_INTRON_CDS_BP,
+        hints=()) -> list[dict]:
+    """Exact additive log-likelihood Viterbi DP over candidate sites.
+
+    Replaces the heuristic locus/ORF/intron-chain search with a single
+    global semi-Markov parse per strand over motif-validated candidate
+    START/DON/ACC events. Exon and intron body scores are exact O(1)
+    prefix-sum queries against non-gene background; site transitions use
+    the Bayes-calibrated Bernoulli log-likelihood ratio
+    ``logit(p_site) - log(site_pos_weight)``.
+    """
+    b = np.frombuffer(s_seq.encode("ascii"), dtype=np.uint8)
+    stop_by_f = _stop_positions_by_frame(b, stops)
+
+    pc = np.clip(p_cds, eps_state, 1.0)
+    if euk:
+        pi = np.clip(p_int, eps_state, 1.0)
+        pbg = np.clip(1.0 - p_cds - p_int, eps_state, 1.0)
+    else:
+        pi = None
+        pbg = np.clip(1.0 - p_cds, eps_state, 1.0)
+    ll_bg = np.log(pbg)
+    ll_cds = np.log(pc) - ll_bg
+
+    P_cds = np.empty(L + 1, dtype=np.float64)
+    P_cds[0] = 0.0
+    np.cumsum(ll_cds, out=P_cds[1:])
+
+    if pp is not None and w_phase > 0.0:
+        pp3 = pp / (pp.sum(axis=1, keepdims=True) + 1e-9)
+        ll_ph = np.log(np.clip(pp3, 0.01, 1.0)) - math.log(1.0 / 3.0)
+        idx = np.arange(L)
+        P_ex = []
+        for g in range(3):
+            ph_g = (idx - g) % 3
+            ps = np.empty(L + 1, dtype=np.float64)
+            ps[0] = 0.0
+            np.cumsum(ll_cds + w_phase * ll_ph[idx, ph_g], out=ps[1:])
+            P_ex.append(ps)
+    else:
+        P_ex = [P_cds, P_cds, P_cds]
+
+    if euk:
+        ll_int = np.log(pi) - ll_bg
+        P_int = np.empty(L + 1, dtype=np.float64)
+        P_int[0] = 0.0
+        np.cumsum(ll_int, out=P_int[1:])
+        strong_cds = ((p_cds >= 0.70) & (p_int < 0.20)).astype(np.int32)
+        P_scds = np.empty(L + 1, dtype=np.int32)
+        P_scds[0] = 0
+        np.cumsum(strong_cds, out=P_scds[1:])
+    else:
+        P_int = None
+        P_scds = None
+
+    # Active-region mask suppresses unsupervised intergenic site noise
+    # (train_refiner masks L_site to +-500 bp around annotated genes).
+    if active_thr > 0.0:
+        act_sig = (p_cds + p_int) if euk else p_cds
+        act_mask = _active_window(act_sig >= active_thr, 64)
+    else:
+        act_mask = None
+
+    starts_set = set(starts)
+    smask = p_start >= site_thr
+    if act_mask is not None:
+        smask &= act_mask
+    if peak_ratio > 0.0:
+        smask &= p_start >= peak_ratio * _local_max_1d(p_start, peak_rad)
+    cand_starts = [int(i) for i in np.flatnonzero(smask)
+                   if i + 3 <= L and s_seq[i:i + 3] in starts_set]
+
+    hint_set = set(hints)
+    hint_d = {d for d, _ in hint_set}
+    hint_a = {a for _, a in hint_set}
+
+    if euk:
+        dmask = p_don >= site_thr
+        if act_mask is not None:
+            dmask &= act_mask
+        if peak_ratio > 0.0:
+            dmask &= p_don >= peak_ratio * _local_max_1d(p_don, peak_rad)
+        don_raw = set(int(d) for d in np.flatnonzero(dmask)
+                      if 3 <= d <= L - min_intron - 3) | hint_d
+        cand_dons = sorted(d for d in don_raw
+                           if 3 <= d <= L - min_intron - 3
+                           and s_seq[d:d + 2] in ("GT", "GC", "AT"))
+        don_motif = {d: s_seq[d:d + 2] for d in cand_dons}
+
+        amask = p_acc >= site_thr
+        if act_mask is not None:
+            amask &= act_mask
+        if peak_ratio > 0.0:
+            amask &= p_acc >= peak_ratio * _local_max_1d(p_acc, peak_rad)
+        acc_raw = set(int(x) + 1 for x in np.flatnonzero(amask)
+                      if min_intron + 2 <= x + 1 <= L - 3) | hint_a
+        cand_accs = sorted(a for a in acc_raw
+                           if min_intron + 2 <= a <= L - 3
+                           and s_seq[a - 2:a] in ("AG", "AC"))
+        acc_motif = {a: s_seq[a - 2:a] for a in cand_accs}
+    else:
+        cand_dons, cand_accs = [], []
+        don_motif, acc_motif = {}, {}
+
+    events = ([(a, 0) for a in cand_accs]
+              + [(s, 1) for s in cand_starts]
+              + [(d, 2) for d in cand_dons])
+    events.sort()
+
+    best_bg_score = 0.0
+    best_bg_gid = -1
+    genes_pool = []
+    don_dp = {}
+    acc_dp = {}
+    best_at_stop = {}
+    stop_heap = []
+    in_heap = set()
+    ov_limit = 0 if euk else max_prok_ov
+
+    def _record_stop(u, sc, term_key, start_pos):
+        prev = best_at_stop.get(u)
+        if prev is None or sc > prev[0]:
+            best_at_stop[u] = (sc, term_key, start_pos)
+            if u not in in_heap:
+                in_heap.add(u)
+                heapq.heappush(stop_heap, (u + 3, u))
+
+    def _flush_bg(pos):
+        nonlocal best_bg_score, best_bg_gid
+        while stop_heap and stop_heap[0][0] <= pos:
+            end, u = heapq.heappop(stop_heap)
+            sc, tkey, spos = best_at_stop[u]
+            gid = len(genes_pool)
+            genes_pool.append((end, sc, tkey, u, spos))
+            if sc > best_bg_score:
+                best_bg_score = sc
+                best_bg_gid = gid
+
+    log_pw = math.log(site_pos_weight) if site_pos_weight > 0 else 0.0
+    n_dons = len(cand_dons)
+
+    for pos, kind in events:
+        if kind == 1:  # START
+            s = pos
+            _flush_bg(s)
+            prev_sc = best_bg_score
+            prev_gid = best_bg_gid
+            # Prokaryotic short operon overlap (e.g. 1-bp TAATG, 4-bp ATGA)
+            if ov_limit > 0 and stop_heap:
+                for end_p, u_p in stop_heap:
+                    if s < end_p <= s + ov_limit:
+                        sc_p, tkey_p, spos_p = best_at_stop[u_p]
+                        ov = end_p - s
+                        adj = sc_p - float(P_cds[end_p] - P_cds[s]) - 0.5 * ov
+                        if adj > prev_sc:
+                            gid_p = len(genes_pool)
+                            genes_pool.append((end_p, sc_p, tkey_p, u_p, spos_p))
+                            prev_sc = adj
+                            prev_gid = gid_p
+
+            s_sc = prev_sc + pen_gene + w_site * _site_ll(
+                float(p_start[s]), eps_site, log_pw)
+            g = s % 3
+            u = _next_stop(stop_by_f, s + 3, g)
+            skey = ("START", s, prev_gid)
+            if u >= 0 and u + 3 - s >= min_cds_len:
+                ex_sc = float(P_ex[g][u + 3] - P_ex[g][s])
+                tot = s_sc + ex_sc + w_site * _site_ll(
+                    float(p_stop[u]), eps_site, log_pw)
+                if tot > prev_sc:
+                    _record_stop(u, tot, skey, s)
+            if euk and n_dons:
+                d_lo = bisect.bisect_left(cand_dons, s + min_exon)
+                d_hi = bisect.bisect_right(cand_dons, u + 2 if u >= 0 else L)
+                for di in range(d_lo, d_hi):
+                    d = cand_dons[di]
+                    ex_sc = float(P_ex[g][d] - P_ex[g][s])
+                    sc = (s_sc + ex_sc + pen_intron
+                          + w_site * _site_ll(float(p_don[d]), eps_site,
+                                              log_pw))
+                    dk = (d, (d - g) % 3)
+                    cur = don_dp.get(dk)
+                    if cur is None or sc > cur[0]:
+                        don_dp[dk] = (sc, skey, d - s, s)
+
+        elif kind == 2:  # DON
+            d = pos
+            dm = don_motif[d]
+            is_u12 = (dm == "AT")
+            motif_prior = 0.0 if dm == "GT" else (-0.5 if dm == "GC" else -3.0)
+            a_lo = bisect.bisect_left(cand_accs, d + min_intron)
+            a_hi = bisect.bisect_right(cand_accs, min(L - 3, d + max_intron))
+            if a_lo >= a_hi:
+                continue
+            active = [(ph, don_dp[(d, ph)]) for ph in (0, 1, 2)
+                      if (d, ph) in don_dp]
+            if not active:
+                continue
+            dkeys = [(ph, e[0], ("DON", d, ph, e[1]), e[2], e[3])
+                     for ph, e in active]
+            scds_d = int(P_scds[d])
+            p_int_d = float(P_int[d])
+            for ai in range(a_lo, a_hi):
+                a = cand_accs[ai]
+                if (max_intron_cds_bp > 0
+                        and int(P_scds[a]) - scds_d > max_intron_cds_bp):
+                    break
+                if is_u12 != (acc_motif[a] == "AC"):
+                    continue
+                edge_base = (float(P_int[a]) - p_int_d + motif_prior
+                             + w_site * _site_ll(float(p_acc[a - 1]),
+                                                 eps_site, log_pw)
+                             + (2.0 if (d, a) in hint_set else 0.0))
+                for ph, d_sc, dkey, cds_len_so_far, spos in dkeys:
+                    if ph == 1 and (s_seq[d - 1] + s_seq[a:a + 2]) in stops:
+                        continue
+                    if ph == 2 and (s_seq[d - 2:d] + s_seq[a]) in stops:
+                        continue
+                    sc = d_sc + edge_base
+                    ak = (a, ph)
+                    cur = acc_dp.get(ak)
+                    if cur is None or sc > cur[0]:
+                        acc_dp[ak] = (sc, dkey, cds_len_so_far, spos)
+
+        else:  # ACC (kind == 0)
+            a = pos
+            for ph in (0, 1, 2):
+                entry = acc_dp.get((a, ph))
+                if entry is None:
+                    continue
+                a_sc, a_prev, cds_len_so_far, spos = entry
+                akey = ("ACC", a, ph, a_prev)
+                g = (a - ph) % 3
+                c0 = a + ((3 - ph) % 3)
+                u = _next_stop(stop_by_f, c0, g)
+                if u >= 0 and cds_len_so_far + (u + 3 - a) >= min_cds_len:
+                    ex_sc = float(P_ex[g][u + 3] - P_ex[g][a])
+                    tot = a_sc + ex_sc + w_site * _site_ll(
+                        float(p_stop[u]), eps_site, log_pw)
+                    _record_stop(u, tot, akey, spos)
+                d_lo = bisect.bisect_left(cand_dons, a + min_exon)
+                d_hi = bisect.bisect_right(cand_dons, u + 2 if u >= 0 else L)
+                for di in range(d_lo, d_hi):
+                    d = cand_dons[di]
+                    ex_sc = float(P_ex[g][d] - P_ex[g][a])
+                    sc = (a_sc + ex_sc + pen_intron
+                          + w_site * _site_ll(float(p_don[d]), eps_site,
+                                              log_pw))
+                    dk = (d, (d - g) % 3)
+                    cur = don_dp.get(dk)
+                    if cur is None or sc > cur[0]:
+                        don_dp[dk] = (sc, akey, cds_len_so_far + (d - a), spos)
+
+    _flush_bg(L + 1)
+
+    genes = []
+    gid = best_bg_gid
+    while gid >= 0:
+        end, sc, tkey, u, spos = genes_pool[gid]
+        ivs = []
+        node = tkey
+        prev_gid = -1
+        while True:
+            if node[0] == "START":
+                a_pos, prev_gid = node[1], node[2]
+                break
+            elif node[0] == "ACC":
+                acc_pos, _ph, dnode = node[1], node[2], node[3]
+                don_pos, _dph, prev_node = dnode[1], dnode[2], dnode[3]
+                ivs.append((don_pos, acc_pos))
+                node = prev_node
+            else:
+                raise RuntimeError(f"unexpected traceback node {node[0]}")
+        ivs.reverse()
+        prev_sc = genes_pool[prev_gid][1] if prev_gid >= 0 else 0.0
+        g_score = sc - prev_sc
+        ex_slices = []
+        cur_e = a_pos
+        for d, ac in ivs:
+            ex_slices.append((cur_e, d))
+            cur_e = ac
+        ex_slices.append((cur_e, end))
+        tot_c = sum(float(p_cds[s0:e0].sum()) for s0, e0 in ex_slices)
+        tot_o = sum(float(p_other[s0:e0].sum()) for s0, e0 in ex_slices)
+        share = tot_c / (tot_c + tot_o + 1e-9)
+        if share >= 0.25 and g_score > 0:
+            g_dict = {"strand": strand, "frame": None, "domains": [],
+                      "score": g_score, "strand_share": share}
+            if strand == "+":
+                g_dict["start"], g_dict["end"], g_dict["introns"] = (
+                    a_pos, end, ivs)
+            else:
+                g_dict["start"], g_dict["end"] = L - end, L - a_pos
+                g_dict["introns"] = [(L - ac, L - d)
+                                     for d, ac in reversed(ivs)]
+            genes.append(g_dict)
+        gid = prev_gid
+    genes.reverse()
+    return genes
 
 
 def _refiner_decode_strand(seq_u, L, p_state, p_site, res, strand,
