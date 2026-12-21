@@ -84,17 +84,26 @@ def _active_window(mask: np.ndarray, rad: int = 64) -> np.ndarray:
     return (ps[hi] - ps[lo]) > 0
 
 
+def _unweight_state(p_state: np.ndarray, mode) -> np.ndarray:
+    if not mode:
+        return p_state
+    if mode == "cds_only":
+        sw = np.array([1.0, 1.5, 1.0, 1.5, 1.0, 1.0, 2.0], dtype=np.float32)
+    else:
+        sw = np.array([1.0, 1.5, 2.5, 1.5, 2.5, 1.0, 2.0], dtype=np.float32)
+    out = p_state / sw[None, :]
+    return out / (out.sum(axis=1, keepdims=True) + 1e-9)
+
+
 def _intron_miss_summary(seq_u, p_state, p_site, true_intr, genes,
-                         euk, site_thr, peak_ratio, peak_rad, active_thr,
-                         eps_state, max_intron_cds_bp, undo_state_w):
+                         euk, max_intron, site_thr, peak_ratio, peak_rad,
+                         active_thr, eps_state, max_intron_cds_bp,
+                         undo_state_w):
     """Classify every missed canonical intron to pinpoint remaining loss."""
     if not euk or not true_intr:
         return {}
     L = len(seq_u)
-    if undo_state_w:
-        sw = np.array([1.0, 1.5, 2.5, 1.5, 2.5, 1.0, 2.0], dtype=np.float32)
-        p_state = p_state / sw[None, :]
-        p_state = p_state / (p_state.sum(axis=1, keepdims=True) + 1e-9)
+    p_state = _unweight_state(p_state, undo_state_w)
     pred_exact = {(g["strand"], d, a) for g in genes
                   for d, a in g.get("introns", [])}
     pred_by_st = {"+": [], "-": []}
@@ -137,7 +146,9 @@ def _intron_miss_summary(seq_u, p_state, p_site, true_intr, genes,
         d, a = (d_g, a_g) if plus else (L - a_g, L - d_g)
         don_ok = (3 <= d <= L - 38 and dm[d] and s_seq[d:d + 2] in ("GT", "GC", "AT"))
         acc_ok = (37 <= a <= L - 3 and am[a - 1] and s_seq[a - 2:a] in ("AG", "AC"))
-        if not don_ok or not acc_ok:
+        if a - d > max_intron:
+            c["too_long"] += 1
+        elif not don_ok or not acc_ok:
             if not don_ok and not acc_ok:
                 c["both_not_cand"] += 1
             elif not don_ok:
@@ -637,11 +648,7 @@ def viterbi_decode(seq: str, res, p_state, p_site, p_phase,
                    stops, starts, euk: bool, undo_state_w: bool = True, **kw):
     seq_u = seq.upper()
     L = len(seq_u)
-    if undo_state_w:
-        # Exact Bayes correction for STATE_W=[1, 1.5, 2.5, 1.5, 2.5, 1, 2]
-        sw = np.array([1.0, 1.5, 2.5, 1.5, 2.5, 1.0, 2.0], dtype=np.float32)
-        p_state = p_state / sw[None, :]
-        p_state = p_state / (p_state.sum(axis=1, keepdims=True) + 1e-9)
+    p_state = _unweight_state(p_state, undo_state_w)
     max_intron = clade_max_intron(res) if euk else 0
     genes = []
     genes += viterbi_decode_strand(
@@ -665,21 +672,21 @@ def viterbi_decode(seq: str, res, p_state, p_site, p_phase,
 
 
 SWEEP_CONFIGS = [
-    ("logit_w6_e05", dict(site_thr=0.05, peak_ratio=0.75, active_thr=0.10,
-                          eps_state=0.05, eps_site=1e-3, use_logit=True,
-                          site_pos_weight=12.0, undo_state_w=True,
-                          w_site=6.0, w_phase=0.5,
-                          pen_gene=-25.0, pen_intron=-10.0)),
-    ("logit_w12_e05", dict(site_thr=0.05, peak_ratio=0.75, active_thr=0.10,
-                           eps_state=0.05, eps_site=1e-3, use_logit=True,
-                           site_pos_weight=12.0, undo_state_w=True,
+    ("logit_now_w12", dict(site_thr=0.05, peak_ratio=0.75, active_thr=0.10,
+                           eps_state=0.05, eps_site=1e-4, use_logit=True,
+                           site_pos_weight=12.0, undo_state_w=False,
                            w_site=12.0, w_phase=0.5,
-                           pen_gene=-40.0, pen_intron=-20.0)),
-    ("logit_w20_e05", dict(site_thr=0.05, peak_ratio=0.75, active_thr=0.10,
-                           eps_state=0.05, eps_site=1e-3, use_logit=True,
-                           site_pos_weight=12.0, undo_state_w=True,
+                           pen_gene=-45.0, pen_intron=-20.0)),
+    ("logit_cdsW_w15", dict(site_thr=0.05, peak_ratio=0.75, active_thr=0.10,
+                            eps_state=0.05, eps_site=1e-4, use_logit=True,
+                            site_pos_weight=12.0, undo_state_w="cds_only",
+                            w_site=15.0, w_phase=0.5,
+                            pen_gene=-55.0, pen_intron=-25.0)),
+    ("logit_now_w20", dict(site_thr=0.05, peak_ratio=0.75, active_thr=0.10,
+                           eps_state=0.05, eps_site=1e-4, use_logit=True,
+                           site_pos_weight=12.0, undo_state_w=False,
                            w_site=20.0, w_phase=0.5,
-                           pen_gene=-60.0, pen_intron=-35.0)),
+                           pen_gene=-70.0, pen_intron=-30.0)),
 ]
 
 
@@ -738,7 +745,10 @@ def main():
         true_intr = _true_introns(rows_canon, L, seq_u)
         n_ti = len(true_intr)
 
-        print(f"\n================ {name} ({res.contig}, L={L:,}, euk={euk}, gc={c_gcode}) "
+        max_intron = clade_max_intron(res) if euk else 0
+        phy = (res.taxon.names.get("phylum") if getattr(res, "taxon", None) else None)
+        print(f"\n================ {name} ({res.contig}, L={L:,}, euk={euk}, "
+              f"gc={c_gcode}, phy={phy}, max_int={max_intron}) "
               f"[nn={t_nn:.1f}s] ================", flush=True)
         print(f"  RAW p_state nucF1={raw_f1:.4f} | RAW sites={sites}", flush=True)
 
@@ -760,6 +770,7 @@ def main():
             bdiag = _boundary_summary(seq_u, p_site, rows_canon, genes)
             imiss = _intron_miss_summary(
                 seq_u, p_state, p_site, true_intr, genes, euk=euk,
+                max_intron=max_intron,
                 site_thr=cfg["site_thr"], peak_ratio=cfg["peak_ratio"],
                 peak_rad=cfg.get("peak_rad", 4),
                 active_thr=cfg.get("active_thr", 0.10),
