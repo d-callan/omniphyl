@@ -25,6 +25,7 @@ import math
 import pickle
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +60,110 @@ def _canon_rows(gff_path: str, seqid: str):
             for iv in rec["ivs"]]
 
 
+def _local_max(arr: np.ndarray, rad: int = 4) -> np.ndarray:
+    """Sliding max over [i - rad, i + rad] in O(rad * L) vectorized NumPy."""
+    out = arr.copy()
+    L = len(arr)
+    for k in range(1, rad + 1):
+        if k >= L:
+            break
+        np.maximum(out[k:], arr[:-k], out=out[k:])
+        np.maximum(out[:-k], arr[k:], out=out[:-k])
+    return out
+
+
+def _site_peak_stats(p_site, ref_rows, L, half=6):
+    by_tx = {}
+    for tx, st, iv in ref_rows:
+        by_tx.setdefault((tx, st), []).append(iv)
+    pts = {"start": [], "stop": [], "don": [], "acc": []}
+    for (_tx, st), ivs in by_tx.items():
+        ivs = sorted(ivs)
+        s0, e0 = ivs[0][0], ivs[-1][1]
+        if e0 > L or s0 < 0:
+            continue
+        if st == "+":
+            pts["start"].append((s0, S_START_P))
+            pts["stop"].append((max(0, e0 - 3), S_STOP_P))
+            for i in range(len(ivs) - 1):
+                pts["don"].append((ivs[i][1], S_DON_P))
+                pts["acc"].append((ivs[i + 1][0] - 1, S_ACC_P))
+        else:
+            pts["start"].append((e0 - 1, S_START_M))
+            pts["stop"].append((min(L - 1, s0 + 2), S_STOP_M))
+            for i in range(len(ivs) - 1):
+                pts["don"].append((ivs[i + 1][0] - 1, S_DON_M))
+                pts["acc"].append((ivs[i][1], S_ACC_M))
+    out = {}
+    for k, items in pts.items():
+        if not items:
+            continue
+        ge05 = pk = 0
+        vals = []
+        for pos, ch in items:
+            v = float(p_site[pos, ch])
+            vals.append(v)
+            ge05 += v >= 0.05
+            lo, hi = max(0, pos - half), min(L, pos + half + 1)
+            pk += (int(p_site[lo:hi, ch].argmax()) + lo == pos)
+        n = len(items)
+        out[k] = {
+            "n": n, "p>=0.05": round(ge05 / n, 3),
+            "peak_acc": round(pk / n, 3),
+            "med_p": round(float(np.median(vals)), 3),
+        }
+    return out
+
+
+def _boundary_summary(seq_u, p_site, ref_rows, genes):
+    c = classify_contig("c", {"c": ref_rows}, genes, seq_u)
+    ref, preds = c["ref"], c["preds"]
+    counts = Counter()
+    start_shifts = []
+    up = model_pref = 0
+    trans = Counter()
+    for p in preds:
+        if p["class"] != "boundary":
+            continue
+        t = ref[p["ref_hits"][0]]
+        plus = t["strand"] == "+"
+        pe, te = sorted(p["exons"]), sorted(t["exons"])
+        last = len(pe) - 1
+        for i, ((ps, pe_), (ts, te_)) in enumerate(zip(pe, te)):
+            for end_name, d in (("lo", ps - ts), ("hi", pe_ - te_)):
+                if d == 0:
+                    continue
+                if (i == 0 and end_name == "lo" and plus) or (
+                        i == last and end_name == "hi" and not plus):
+                    counts["start"] += 1
+                    signed = (ps - ts) if plus else (te_ - pe_)
+                    start_shifts.append(signed)
+                    if signed < 0:
+                        up += 1
+                    if plus:
+                        tc, pc = seq_u[ts:ts + 3], seq_u[ps:ps + 3]
+                        pt, pp_s = float(p_site[ts, S_START_P]), float(p_site[ps, S_START_P])
+                    else:
+                        tc = revcomp(seq_u[te_ - 3:te_])
+                        pc = revcomp(seq_u[pe_ - 3:pe_])
+                        pt, pp_s = float(p_site[te_ - 1, S_START_M]), float(p_site[pe_ - 1, S_START_M])
+                    trans[f"{tc}->{pc}"] += 1
+                    if pt > pp_s:
+                        model_pref += 1
+                elif (i == last and end_name == "hi" and plus) or (
+                        i == 0 and end_name == "lo" and not plus):
+                    counts["stop"] += 1
+                else:
+                    counts["splice"] += 1
+    med_abs = int(np.median(np.abs(start_shifts))) if start_shifts else 0
+    return {
+        "nz": dict(counts),
+        "start_up": up, "start_down": len(start_shifts) - up,
+        "start_med_bp": med_abs, "model_pref_true": model_pref,
+        "top_codons": trans.most_common(5),
+    }
+
+
 def _stop_positions_by_frame(b: np.ndarray, stops) -> list[list[int]]:
     """Sorted stop-codon start indices per global reading frame 0, 1, 2."""
     L = len(b)
@@ -91,11 +196,11 @@ def viterbi_decode_strand(
         euk: bool, stops, starts,
         min_cds_len: int = 90, min_exon: int = 3,
         min_intron: int = 35, max_intron: int = 15000,
-        site_thr: float = 0.01,
-        eps_state: float = 0.01, eps_site: float = 1e-4,
-        w_site: float = 5.0, w_phase: float = 1.0,
-        pen_gene: float = -15.0, pen_intron: float = -3.0,
-        max_prok_ov: int = 60,
+        site_thr: float = 0.03, peak_ratio: float = 0.75, peak_rad: int = 4,
+        eps_state: float = 0.02, eps_site: float = 1e-4,
+        w_site: float = 8.0, w_phase: float = 1.0,
+        pen_gene: float = -15.0, pen_intron: float = -6.0,
+        max_prok_ov: int = 60, max_intron_cds_bp: int = 300,
         hints=()):
     """Exact additive log-likelihood Viterbi DP over candidate sites."""
     b = np.frombuffer(s_seq.encode("ascii"), dtype=np.uint8)
@@ -137,12 +242,21 @@ def viterbi_decode_strand(
         P_int = np.empty(L + 1, dtype=np.float64)
         P_int[0] = 0.0
         np.cumsum(ll_int, out=P_int[1:])
+        strong_cds = ((p_cds >= 0.70) & (p_int < 0.20)).astype(np.int32)
+        P_scds = np.empty(L + 1, dtype=np.int32)
+        P_scds[0] = 0
+        np.cumsum(strong_cds, out=P_scds[1:])
     else:
         P_int = None
+        P_scds = None
 
-    # Candidate site extraction (motif-validated)
+    # Candidate site extraction (motif-validated + optional peak-NMS to
+    # suppress sigma=2 Gaussian shoulders at +-2..6 bp)
     starts_set = set(starts)
-    cand_starts = [int(i) for i in np.flatnonzero(p_start >= site_thr)
+    smask = p_start >= site_thr
+    if peak_ratio > 0.0:
+        smask &= p_start >= peak_ratio * _local_max(p_start, peak_rad)
+    cand_starts = [int(i) for i in np.flatnonzero(smask)
                    if i + 3 <= L and s_seq[i:i + 3] in starts_set]
 
     hint_set = set(hints)
@@ -150,14 +264,20 @@ def viterbi_decode_strand(
     hint_a = {a for _, a in hint_set}
 
     if euk:
-        don_raw = set(int(d) for d in np.flatnonzero(p_don >= site_thr)
+        dmask = p_don >= site_thr
+        if peak_ratio > 0.0:
+            dmask &= p_don >= peak_ratio * _local_max(p_don, peak_rad)
+        don_raw = set(int(d) for d in np.flatnonzero(dmask)
                       if 3 <= d <= L - min_intron - 3) | hint_d
         cand_dons = sorted(d for d in don_raw
                            if 3 <= d <= L - min_intron - 3
                            and s_seq[d:d + 2] in ("GT", "GC", "AT"))
         don_motif = {d: s_seq[d:d + 2] for d in cand_dons}
 
-        acc_raw = set(int(x) + 1 for x in np.flatnonzero(p_acc >= site_thr)
+        amask = p_acc >= site_thr
+        if peak_ratio > 0.0:
+            amask &= p_acc >= peak_ratio * _local_max(p_acc, peak_rad)
+        acc_raw = set(int(x) + 1 for x in np.flatnonzero(amask)
                       if min_intron + 2 <= x + 1 <= L - 3) | hint_a
         cand_accs = sorted(a for a in acc_raw
                            if min_intron + 2 <= a <= L - 3
@@ -289,29 +409,33 @@ def viterbi_decode_strand(
             a_hi = bisect.bisect_right(cand_accs, min(L - 3, d + max_intron))
             if a_lo >= a_hi:
                 continue
-            for ph in (0, 1, 2):
-                entry = don_dp.get((d, ph))
-                if entry is None:
+            active = [(ph, don_dp[(d, ph)]) for ph in (0, 1, 2)
+                      if (d, ph) in don_dp]
+            if not active:
+                continue
+            dkeys = [(ph, e[0], ("DON", d, ph, e[1]), e[2], e[3])
+                     for ph, e in active]
+            scds_d = int(P_scds[d])
+            p_int_d = float(P_int[d])
+            for ai in range(a_lo, a_hi):
+                a = cand_accs[ai]
+                if max_intron_cds_bp > 0 and int(P_scds[a]) - scds_d > max_intron_cds_bp:
+                    break
+                am = acc_motif[a]
+                if is_u12 != (am == "AC"):
                     continue
-                d_sc, _prev, cds_len_so_far, spos = entry
-                dkey = ("DON", d, ph, _prev)
-                p_int_d = P_int[d]
-                for ai in range(a_lo, a_hi):
-                    a = cand_accs[ai]
-                    am = acc_motif[a]
-                    if is_u12 != (am == "AC"):
-                        continue
-                    # Split-codon stop check across splice junction
+                int_sc = float(P_int[a]) - p_int_d
+                pa_val = float(p_acc[a - 1])
+                edge_base = (int_sc + motif_prior
+                             + w_site * (math.log(pa_val) if pa_val > eps_site
+                                         else log_eps_s)
+                             + (2.0 if (d, a) in hint_set else 0.0))
+                for ph, d_sc, dkey, cds_len_so_far, spos in dkeys:
                     if ph == 1 and (s_seq[d - 1] + s_seq[a:a + 2]) in stops:
                         continue
                     if ph == 2 and (s_seq[d - 2:d] + s_seq[a]) in stops:
                         continue
-                    int_sc = float(P_int[a] - p_int_d)
-                    pa_val = float(p_acc[a - 1])
-                    sc = (d_sc + int_sc + motif_prior
-                          + w_site * (math.log(pa_val) if pa_val > eps_site
-                                      else log_eps_s)
-                          + (2.0 if (d, a) in hint_set else 0.0))
+                    sc = d_sc + edge_base
                     ak = (a, ph)
                     cur = acc_dp.get(ak)
                     if cur is None or sc > cur[0]:
@@ -432,23 +556,29 @@ def viterbi_decode(seq: str, res, p_state, p_site, p_phase,
                   key=lambda g: (g["start"], g["end"]))
 
 
+SWEEP_CONFIGS = [
+    ("nms_w8_e02", dict(site_thr=0.03, peak_ratio=0.75, eps_state=0.02,
+                        w_site=8.0, w_phase=1.0, pen_gene=-15.0, pen_intron=-6.0)),
+    ("nms_w15_e05", dict(site_thr=0.03, peak_ratio=0.75, eps_state=0.05,
+                         w_site=15.0, w_phase=1.0, pen_gene=-20.0, pen_intron=-10.0)),
+    ("nms_w25_e05_p15", dict(site_thr=0.03, peak_ratio=0.75, eps_state=0.05,
+                             w_site=25.0, w_phase=0.5, pen_gene=-25.0, pen_intron=-15.0)),
+]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--panel", action="append", required=True,
                     metavar="NAME,RES_PKL,REF_GFF[,CONTIG]")
     ap.add_argument("--device", default="cpu")
-    ap.add_argument("--w-site", type=float, default=5.0)
-    ap.add_argument("--w-phase", type=float, default=1.0)
-    ap.add_argument("--pen-gene", type=float, default=-15.0)
-    ap.add_argument("--pen-intron", type=float, default=-3.0)
-    ap.add_argument("--site-thr", type=float, default=0.01)
+    ap.add_argument("--sweep", action="store_true",
+                    help="Test SWEEP_CONFIGS on each genome's cached tracks")
     args = ap.parse_args()
 
     ref = load_refiner(args.ckpt, device=args.device)
-    print(f"Viterbi params: w_site={args.w_site} w_phase={args.w_phase} "
-          f"pen_gene={args.pen_gene} pen_intron={args.pen_intron} "
-          f"site_thr={args.site_thr}", flush=True)
+    configs = SWEEP_CONFIGS if args.sweep else [SWEEP_CONFIGS[0]]
+
     for spec in args.panel:
         parts = spec.split(",")
         name, res_pkl, gff = parts[:3]
@@ -478,16 +608,8 @@ def main():
         t0 = time.time()
         p_state, p_site, p_phase = refiner_tracks(
             ref, seq_u, res, gcode=c_gcode, device=args.device, batch_size=32)
-        t1 = time.time()
-        genes = viterbi_decode(
-            seq, res, p_state, p_site, p_phase,
-            stops=c_stops, starts=starts, euk=euk,
-            w_site=args.w_site, w_phase=args.w_phase,
-            pen_gene=args.pen_gene, pen_intron=args.pen_intron,
-            site_thr=args.site_thr)
-        t2 = time.time()
+        t_nn = time.time() - t0
 
-        # Raw p_state nuc F1
         ref_mask = np.zeros(L, dtype=bool)
         for _tx, _st, (s, e) in rows_all:
             ref_mask[max(0, s):min(L, e)] = True
@@ -495,32 +617,39 @@ def main():
                  + p_state[:, ST_DUAL]) >= 0.5
         tp = int((raw_p & ref_mask).sum())
         raw_f1 = 2 * tp / max(1, int(ref_mask.sum()) + int(raw_p.sum()))
-
-        f1_all = _nuc_exon_f1(rows_all, genes)
-        f1_can = _nuc_exon_f1(rows_canon, genes)
-        pred_intr = {(g["strand"], d, a) for g in genes
-                     for d, a in g.get("introns", [])}
+        sites = _site_peak_stats(p_site, rows_canon, L)
         true_intr = _true_introns(rows_canon, L, seq_u)
         n_ti = len(true_intr)
-        n_exact = sum(1 for plus, d, a, _c, _l in true_intr
-                      if (("+" if plus else "-"), d, a) in pred_intr)
-        s = summarize({res.contig: classify_contig(
-            res.contig, {res.contig: rows_canon}, genes, seq)})
 
-        print(f"\n=== {name} ({res.contig}, L={L:,}, euk={euk}, gc={c_gcode}) "
-              f"[nn={t1-t0:.1f}s vit={t2-t1:.2f}s] ===", flush=True)
-        print(f"  raw_nucF1={raw_f1:.4f} | "
-              f"ALL: nucF1={f1_all['nucleotide']['f1']:.4f} "
-              f"exonF1={f1_all['exon']['f1']:.4f} "
-              f"(sn={f1_all['exon']['sn']:.4f} sp={f1_all['exon']['sp']:.4f}) | "
-              f"CANON: nucF1={f1_can['nucleotide']['f1']:.4f} "
-              f"exonF1={f1_can['exon']['f1']:.4f} "
-              f"(sn={f1_can['exon']['sn']:.4f} sp={f1_can['exon']['sp']:.4f})",
-              flush=True)
-        if n_ti:
-            print(f"  introns exact: {n_exact}/{n_ti} ({100*n_exact/n_ti:.1f}%) "
-                  f"pred_introns={len(pred_intr)}", flush=True)
-        print(f"  ref={s['ref_classes']}  pred={s['pred_classes']}", flush=True)
+        print(f"\n================ {name} ({res.contig}, L={L:,}, euk={euk}, gc={c_gcode}) "
+              f"[nn={t_nn:.1f}s] ================", flush=True)
+        print(f"  RAW p_state nucF1={raw_f1:.4f} | RAW sites={sites}", flush=True)
+
+        for cname, cfg in configs:
+            t1 = time.time()
+            genes = viterbi_decode(
+                seq, res, p_state, p_site, p_phase,
+                stops=c_stops, starts=starts, euk=euk, **cfg)
+            t_vit = time.time() - t1
+
+            f1_all = _nuc_exon_f1(rows_all, genes)
+            f1_can = _nuc_exon_f1(rows_canon, genes)
+            pred_intr = {(g["strand"], d, a) for g in genes
+                         for d, a in g.get("introns", [])}
+            n_exact = sum(1 for plus, d, a, _c, _l in true_intr
+                          if (("+" if plus else "-"), d, a) in pred_intr)
+            s = summarize({res.contig: classify_contig(
+                res.contig, {res.contig: rows_canon}, genes, seq)})
+            bdiag = _boundary_summary(seq_u, p_site, rows_canon, genes)
+            intr_str = (f" | intr={n_exact}/{n_ti} ({100*n_exact/n_ti:.1f}%, pred={len(pred_intr)})"
+                        if n_ti else "")
+            print(f"  [{cname} {t_vit:.2f}s] ALL: nuc={f1_all['nucleotide']['f1']:.4f} "
+                  f"exon={f1_all['exon']['f1']:.4f} | "
+                  f"CANON: nuc={f1_can['nucleotide']['f1']:.4f} "
+                  f"exon={f1_can['exon']['f1']:.4f} "
+                  f"(sn={f1_can['exon']['sn']:.4f} sp={f1_can['exon']['sp']:.4f})"
+                  f"{intr_str}", flush=True)
+            print(f"    pred={s['pred_classes']} | bnd={bdiag}", flush=True)
 
 
 if __name__ == "__main__":
