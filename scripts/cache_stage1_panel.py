@@ -3,8 +3,9 @@
 step 3A).
 
 Reads refiner_v1_selection.tsv, writes per-genome filtered FASTAs
-(include_seqids/exclude_seqids honored; capped at max_bp in header
-order), then runs tracks-only omniphyl.annotate.run_annotate in a
+(include_seqids required and cap-exempt; bulk rows capped at max_bp
+in header order), then runs tracks-only omniphyl.annotate.run_annotate
+in a
 subprocess per genome emitting {out}/{acc}.res.pkl -- the exact
 layout train_refiner.py --cache-dir / eval_refiner_panel.py consume
 (fasta.stem = accession so res.pkl keys line up).
@@ -37,26 +38,84 @@ def write_filtered_fasta(row: dict, raw_fna: Path, out_fa: Path,
                          max_bp: int) -> tuple[int, int]:
     """Write the seqid-filtered, bp-capped FASTA for one panel row.
 
-    include_seqids (when set) is a whitelist; exclude_seqids is always
-    dropped. Returns (n_contigs_kept, bp_kept).
+    include_seqids (when set) is a REQUIRED whitelist: pinned contigs
+    are kept whole and are not charged against max_bp. Heldout eval
+    gates decode exactly those seqids, so a pinned contig larger than
+    the budget must never be silently dropped -- a whole ~50 Mb
+    chromosome costs ~7 GB of tracks: large but feasible, whereas a
+    missing one fails the gate. The cap only bounds bulk rows (no
+    include list), filled in FASTA order. Raises on a missing pinned
+    seqid or an empty result, so coverage failures surface here at
+    cache time, not downstream as 'contig ... not in res.pkl'.
+    Returns (n_contigs_kept, bp_kept).
     """
     include = {s for s in (row.get("include_seqids") or "").split(";")
                if s}
     exclude = {s for s in (row.get("exclude_seqids") or "").split(";")
                if s}
     n_kept = bp_kept = 0
+    seen: set[str] = set()
     with open(out_fa, "w") as out:
         for cid, seq, _hdr in iter_sequences(raw_fna):
+            seen.add(cid)
             if cid in exclude or (include and cid not in include):
                 continue
-            if max_bp and bp_kept + len(seq) > max_bp:
+            if not include and max_bp and bp_kept + len(seq) > max_bp:
                 continue
             out.write(f">{cid}\n")
             for i in range(0, len(seq), 60):
                 out.write(seq[i:i + 60] + "\n")
             n_kept += 1
             bp_kept += len(seq)
+    missing = include - seen
+    if missing:
+        raise RuntimeError(
+            f"pinned seqids absent from {raw_fna.name}: "
+            f"{sorted(missing)}")
+    if not n_kept:
+        raise RuntimeError(
+            f"no contigs kept from {raw_fna.name} "
+            f"(include={sorted(include)} max_bp={max_bp})")
     return n_kept, bp_kept
+
+
+def merge_same_stem(rows: list[dict]) -> list[dict]:
+    """Union panel rows that share one cache stem.
+
+    An accession can have several same-role rows (e.g. a chr22 row
+    plus a chrM row, both heldout) that all map to the same
+    {acc}_heldout.res.pkl. Without merging, the second row hits the
+    'cached' skip and its include_seqids never get tracks -- the same
+    silent-coverage failure class as the budget skip fixed above.
+    Merging runs BEFORE shard splitting so each stem is built complete
+    on exactly one shard. A seqid pinned by one row wins over a
+    sibling row's exclude entry (it was explicitly requested); the
+    merged max_bp takes the max, which only matters for rows without
+    include_seqids since pinned contigs are cap-exempt.
+    """
+    merged: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    for row in rows:
+        key = (row["assembly_accession"], row["role"] == "train")
+        cur = merged.get(key)
+        if cur is None:
+            merged[key] = cur = dict(row)
+            cur["_inc"], cur["_exc"], cur["_cap"] = [], [], 0
+            order.append(key)
+        for s in (row.get("include_seqids") or "").split(";"):
+            if s and s not in cur["_inc"]:
+                cur["_inc"].append(s)
+        for s in (row.get("exclude_seqids") or "").split(";"):
+            if s and s not in cur["_exc"]:
+                cur["_exc"].append(s)
+        cur["_cap"] = max(cur["_cap"], int(row.get("max_bp") or 0))
+    for key in order:
+        cur = merged[key]
+        cur["_exc"] = [s for s in cur["_exc"] if s not in cur["_inc"]]
+        cur["include_seqids"] = ";".join(cur["_inc"])
+        cur["exclude_seqids"] = ";".join(cur["_exc"])
+        cur["max_bp"] = str(cur["_cap"])
+    return [merged[k] for k in order]
 
 
 def annotate_one(fasta: Path, out_prefix: Path, args) -> int:
@@ -107,7 +166,8 @@ def main() -> int:
 
     si, sn = (int(x) for x in args.shard.split("/", 1))
     assert 0 <= si < sn, args.shard
-    rows = [r for i, r in enumerate(load_panel(args.plan))
+    rows = [r for i, r in
+            enumerate(merge_same_stem(load_panel(args.plan)))
             if i % sn == si]
     fasta_dir = args.fasta_dir or args.out.parent / "fasta"
     args.out.mkdir(parents=True, exist_ok=True)
