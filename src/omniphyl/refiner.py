@@ -645,6 +645,7 @@ def _viterbi_decode_strand(
         pen_gene: float = VIT_PEN_GENE, pen_intron: float = VIT_PEN_INTRON,
         max_prok_ov: int = VIT_MAX_PROK_OV,
         max_intron_cds_bp: int = VIT_MAX_INTRON_CDS_BP,
+        int_span_cap: float = 0.0,
         hints=()) -> list[dict]:
     """Exact additive log-likelihood Viterbi DP over candidate sites.
 
@@ -654,6 +655,14 @@ def _viterbi_decode_strand(
     prefix-sum queries against non-gene background; site transitions use
     the Bayes-calibrated Bernoulli log-likelihood ratio
     ``logit(p_site) - log(site_pos_weight)``.
+
+    ``int_span_cap`` (0 = disabled): floor on the accumulated intron-body
+    score ``P_int[a] - P_int[d]`` of a single intron. Without it the cost
+    of a long intron grows linearly with length even when the interior
+    is genuinely intronic-but-weakly-so, making multi-kb introns more
+    expensive than splitting the gene (pen_gene) -- the dominant rice
+    failure mode (int_sc_neg). A cap of e.g. -20 keeps long introns
+    affordable while preserving the per-base penalty for short ones.
     """
     b = np.frombuffer(s_seq.encode("ascii"), dtype=np.uint8)
     stop_by_f = _stop_positions_by_frame(b, stops)
@@ -853,7 +862,10 @@ def _viterbi_decode_strand(
                     break
                 if is_u12 != (acc_motif[a] == "AC"):
                     continue
-                edge_base = (float(P_int[a]) - p_int_d + motif_prior
+                int_span = float(P_int[a]) - p_int_d
+                if int_span_cap < 0.0:
+                    int_span = max(int_span, int_span_cap)
+                edge_base = (int_span + motif_prior
                              + w_site * _site_ll(float(p_acc[a - 1]),
                                                  eps_site, log_pw)
                              + (2.0 if (d, a) in hint_set else 0.0))

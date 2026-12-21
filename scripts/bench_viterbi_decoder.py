@@ -239,6 +239,15 @@ SWEEP_CONFIGS = [
     ("wsite20", dict(w_site=20.0)),
     # Combined priors if single axes are insufficient.
     ("ov15_wph1.5", dict(max_prok_ov=15, w_phase=1.5)),
+    # Intron-economics axis (chicken/rice): flat per-intron penalty vs
+    # floor on accumulated intron-span cost. Rice misses are dominated
+    # by int_sc_neg (long introns unaffordable); chicken by other_skipped
+    # (path competition, indirectly helped by cheaper introns too).
+    ("penint15", dict(pen_intron=-15.0)),
+    ("penint5", dict(pen_intron=-5.0)),
+    ("cap20", dict(int_span_cap=-20.0)),
+    ("cap10", dict(int_span_cap=-10.0)),
+    ("pi5_cap20", dict(pen_intron=-5.0, int_span_cap=-20.0)),
 ]
 
 
