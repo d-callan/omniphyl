@@ -248,6 +248,12 @@ SWEEP_CONFIGS = [
     ("cap20", dict(int_span_cap=-20.0)),
     ("cap10", dict(int_span_cap=-10.0)),
     ("pi5_cap20", dict(pen_intron=-5.0, int_span_cap=-20.0)),
+    # RBS axis (prok start selection): adaptive per-contig SD weight.
+    # The audit showed the signal is real (z=22.7 in bsub) but absent
+    # in Mycoplasma -- adaptive scaling should protect SD-poor genomes.
+    ("rbs5", dict(w_rbs=5.0)),
+    ("rbs10", dict(w_rbs=10.0)),
+    ("rbs20", dict(w_rbs=20.0)),
 ]
 
 

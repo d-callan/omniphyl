@@ -1296,3 +1296,64 @@ def main():
 if __name__ == "__main__":
     main()
     main()
+
+
+def test_rbs_track_spacer_and_length():
+    """_rbs_track credits start positions at canonical spacer only."""
+    from omniphyl.refiner import _rbs_track
+    seq = list("T" * 120)
+    # AGGAGG at 17..22 inclusive -> 3' end idx 23; canonical start
+    # positions x with spacer in [4,11] => x in [27, 34]
+    seq[17:23] = list("AGGAGG")
+    rbs = _rbs_track("".join(seq))
+    # the 6-mer credits [27,34]; its own 4/5-mer submatches additionally
+    # credit 25/26 at lower weight -- all reflect the same real motif
+    assert all(rbs[x] == 6.0 for x in range(27, 35))
+    assert rbs[25] == 4.0 and rbs[26] == 5.0
+    assert rbs[24] == 0.0 and rbs[35] == 0.0
+    # sub-motif GGAG (len 4) alone scores 4
+    seq2 = list("C" * 120)
+    seq2[17:21] = list("GGAG")
+    rbs2 = _rbs_track("".join(seq2))
+    assert rbs2[25] == 4.0  # 3' end idx 21, +4 spacer
+    assert rbs2[25] < 6.0
+
+
+def test_viterbi_rbs_start_selection():
+    """RBS bonus shifts start choice to the SD-backed in-frame start."""
+    import numpy as np
+    from omniphyl.refiner import _viterbi_decode_strand
+    L = 400
+    # two in-frame ATGs at 30 (no SD) and 60 (SD at canonical spacer);
+    # equal p_start so only RBS distinguishes them; ORF stops at 300.
+    seq = list("A" * L)
+    for x in (30, 60):
+        seq[x:x + 3] = list("ATG")
+    seq[300:303] = list("TAA")
+    # canonical SD: AGGAGG at indices 44..49 -> 3' end idx 50, spacer
+    # to start at 60 is 60-50 = 10, inside [4, 11]
+    seq[44:50] = list("AGGAGG")
+    seq = "".join(seq)
+    p_cds = np.full(L, 0.9)
+    p_int = np.zeros(L)
+    p_other = np.zeros(L)
+    p_start = np.full(L, 0.001)
+    p_start[30] = 0.8
+    p_start[60] = 0.8
+    p_stop = np.full(L, 0.001)
+    p_stop[300] = 0.9
+    zeros = np.zeros(L)
+    kw = dict(euk=False, stops=("TAA", "TAG", "TGA"), starts=("ATG",),
+              min_cds_len=60)
+    no_rbs = _viterbi_decode_strand(seq, "+", L, p_cds, p_int, p_other,
+                                    p_start, p_stop, zeros, zeros, None,
+                                    w_rbs=0.0, **kw)
+    # large w_rbs: this is a mechanism test (does the term engage and
+    # flip start choice), not a realism test -- in this synthetic no
+    # upstream gene exists so extension is otherwise free
+    with_rbs = _viterbi_decode_strand(seq, "+", L, p_cds, p_int, p_other,
+                                      p_start, p_stop, zeros, zeros, None,
+                                      w_rbs=100.0, **kw)
+    assert len(no_rbs) == len(with_rbs) == 1
+    assert no_rbs[0]["start"] == 30       # longest ORF wins without RBS
+    assert with_rbs[0]["start"] == 60     # SD-backed start wins with RBS

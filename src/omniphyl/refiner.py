@@ -619,6 +619,41 @@ def _next_stop(stop_by_f: list[list[int]], c0: int, g: int) -> int:
     return arr[idx] if idx < len(arr) else -1
 
 
+def _rbs_track(s_seq: str, lo_spacer: int = 4, hi_spacer: int = 11,
+               core: str = "AGGAGG") -> np.ndarray:
+    """Per-position Shine-Dalgarno support score for start candidates.
+
+    For every exact contiguous occurrence of the core 6-mer or its
+    4/5-mer submotifs (Hyatt et al. 2010 hierarchy), credit start-codon
+    positions downstream at canonical spacer [lo_spacer, hi_spacer] with
+    the motif length (4/5/6). Positions keep the maximum credit across
+    all hits. Vectorized: O(L) per motif per spacer offset.
+    """
+    L = len(s_seq)
+    rbs = np.zeros(L, dtype=np.float32)
+    b = np.frombuffer(s_seq.encode("ascii"), dtype=np.uint8)
+    subs = ((6, ("AGGAGG",)), (5, ("AGGAG", "GGAGG")),
+            (4, ("GGAG", "GAGG", "AGGA")))
+    for ln, motifs in subs:
+        for sub in motifs:
+            n = len(sub)
+            if L < n:
+                continue
+            sb = sub.encode("ascii")
+            m = np.ones(L - n + 1, dtype=bool)
+            for k in range(n):
+                m &= b[k:k + len(m)] == sb[k]
+            idx = np.flatnonzero(m)
+            if not len(idx):
+                continue
+            for off in range(lo_spacer, hi_spacer + 1):
+                tgt = idx + n + off
+                tgt = tgt[tgt < L]
+                if len(tgt):
+                    np.maximum.at(rbs, tgt, float(ln))
+    return rbs
+
+
 def _site_ll(p: float, eps: float, log_pw: float) -> float:
     pc = p if p > eps else eps
     hi = 1.0 - eps
@@ -646,6 +681,7 @@ def _viterbi_decode_strand(
         max_prok_ov: int = VIT_MAX_PROK_OV,
         max_intron_cds_bp: int = VIT_MAX_INTRON_CDS_BP,
         int_span_cap: float = 0.0,
+        w_rbs: float = 0.0,
         hints=()) -> list[dict]:
     """Exact additive log-likelihood Viterbi DP over candidate sites.
 
@@ -794,6 +830,43 @@ def _viterbi_decode_strand(
     log_pw = math.log(site_pos_weight) if site_pos_weight > 0 else 0.0
     n_dons = len(cand_dons)
 
+    # Prokaryotic RBS evidence (Shine-Dalgarno). The audit on held-out
+    # prokaryotes (scripts/audit_prok_starts.py) showed annotated starts
+    # carry strongly enriched SD motifs vs both internal decoys and the
+    # decoder's wrongly-chosen starts, while Mycoplasma (leaderless/SD-
+    # poor biology) shows almost none -- so the weight is scaled per
+    # contig by the canonical-SD enrichment of candidate starts over
+    # background interior motif positions, not applied as a fixed bonus.
+    rbs = None
+    rbs_w = 0.0
+    if w_rbs > 0.0 and not euk and cand_starts:
+        rbs = _rbs_track(s_seq)
+        canon = rbs >= 4.0
+        fg = float(canon[np.asarray(cand_starts)].mean())
+        # background: start-motif positions inside strongly-coding
+        # sequence that were not selected as candidates (dominated by
+        # interior in-frame motifs, not real starts)
+        if len(starts_set):
+            mmask = np.zeros(L - 2, dtype=bool)
+            b = np.frombuffer(s_seq.encode("ascii"), dtype=np.uint8)
+            for st_motif in starts_set:
+                sb = st_motif.encode("ascii")
+                mmask |= ((b[:-2] == sb[0]) & (b[1:-1] == sb[1])
+                          & (b[2:] == sb[2]))
+            ipos = np.flatnonzero(mmask)
+            ipos = ipos[(p_cds[ipos] >= 0.7)]
+            if len(ipos):
+                is_cand = np.zeros(L, dtype=bool)
+                is_cand[np.asarray(cand_starts)] = True
+                ipos = ipos[~is_cand[ipos]]
+            bg = float(canon[ipos].mean()) if len(ipos) else 0.0
+        else:
+            bg = 0.0
+        # bsub diff .62 / t7 .89 -> mult ~1.0; mjan .14 -> .28;
+        # myco .07 -> .14 (SD-poor genomes get almost no RBS weight)
+        mult = min(1.0, max(0.0, (fg - bg) * 2.0))
+        rbs_w = w_rbs * mult
+
     for pos, kind in events:
         if kind == 1:  # START
             s = pos
@@ -815,6 +888,8 @@ def _viterbi_decode_strand(
 
             s_sc = prev_sc + pen_gene + w_site * _site_ll(
                 float(p_start[s]), eps_site, log_pw)
+            if rbs is not None and rbs_w > 0.0:
+                s_sc += rbs_w * (float(rbs[s]) / 6.0)
             g = s % 3
             u = _next_stop(stop_by_f, s + 3, g)
             skey = ("START", s, prev_gid)
