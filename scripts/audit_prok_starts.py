@@ -20,6 +20,7 @@ Usage:
 """
 import argparse
 import gzip
+import math
 import json
 import pickle
 import shutil
@@ -42,6 +43,10 @@ from omniphyl.annotate import (_gcode_stops, _scan_codon_counts,  # noqa: E402
 from omniphyl.encode import GCODE_STARTS  # noqa: E402
 from omniphyl.io import revcomp  # noqa: E402
 from omniphyl.refiner import (load_refiner, refiner_tracks,  # noqa: E402
+                              _site_ll, _unweight_state,
+                              VIT_EPS_STATE, VIT_EPS_SITE, VIT_W_SITE,
+                              VIT_W_PHASE, VIT_SITE_POS_WEIGHT,
+                              VIT_MAX_PROK_OV,
                               decode_with_refiner,
                               ST_CDS_P, ST_CDS_M, ST_DUAL,
                               S_START_P, S_START_M)
@@ -483,6 +488,189 @@ def _sd_stats(pos_ctrl, decoys, pairs):
     return out
 
 
+
+# ------------------------------------------------- probe E: score margins
+
+def _strand_arrays(seq, p_state, p_site, p_phase, strand, w_phase,
+                   eps_state):
+    """Replicate decode_with_refiner's per-strand orientation exactly.
+
+    Returns (s_seq, p_start, P_ex, P_cds) in strand-oriented coords.
+    """
+    L = len(seq)
+    p_st = _unweight_state(p_state)
+    if strand == "+":
+        s_seq = seq
+        p_cds = p_st[:, ST_CDS_P] + p_st[:, ST_DUAL]
+        p_start = p_site[:, S_START_P]
+        pp = p_phase[:, :3] if p_phase is not None else None
+    else:
+        s_seq = revcomp(seq)
+        p_cds = p_st[::-1, ST_CDS_M] + p_st[::-1, ST_DUAL]
+        p_start = p_site[::-1, S_START_M]
+        pp = p_phase[::-1, 3:] if p_phase is not None else None
+    pc = np.clip(p_cds, eps_state, 1.0)
+    pbg = np.clip(1.0 - p_cds, eps_state, 1.0)
+    ll_cds = np.log(pc) - np.log(pbg)
+    P_cds = np.empty(L + 1)
+    P_cds[0] = 0.0
+    np.cumsum(ll_cds, out=P_cds[1:])
+    if pp is not None and w_phase > 0.0:
+        pp3 = pp / (pp.sum(axis=1, keepdims=True) + 1e-9)
+        ll_ph = np.log(np.clip(pp3, 0.01, 1.0)) - math.log(1.0 / 3.0)
+        idx = np.arange(L)
+        P_ex = []
+        for g in range(3):
+            ph_g = (idx - g) % 3
+            ps = np.empty(L + 1)
+            ps[0] = 0.0
+            np.cumsum(ll_cds + w_phase * ll_ph[idx, ph_g], out=ps[1:])
+            P_ex.append(ps)
+    else:
+        P_ex = [P_cds, P_cds, P_cds]
+    return s_seq, p_start, P_ex, P_cds
+
+
+def score_margin_pair(strand, rst, pst, stop, L, s_seq, p_start, P_ex,
+                      P_cds, starts, ov_limit, w_site, eps_site, log_pw,
+                      eps_unclip=1e-6):
+    """Exact Viterbi score decomposition for one same-stop pair.
+
+    All positions rst/pst are transcript-oriented genomic coords (as in
+    pair_same_stop rows); they are mapped to strand-oriented coords here.
+    Returns None if the pair is not in-frame or either start codon is not
+    a valid start motif in strand orientation.
+
+    Margin sign convention: positive delta favors the REFERENCE start.
+    delta_ex: exon-body score difference (P_ex integral over the segment
+        by which the two starts differ; identical stop cancels out).
+    delta_site: w_site * start-site logit difference.
+    delta_prev: difference in prokaryotic overlap-adjustment penalties
+        relative to the best upstream decoded gene (approximation: uses
+        the simplified non-DP penalty term; zero when no upstream gene
+        overlaps either start within ov_limit).
+    delta_site_nc: delta_site recomputed with eps=eps_unclip, i.e. the
+        counterfactual margin if site logits were not clipped at
+        eps_site=1e-3 (tests how much ranking is destroyed by clipping).
+    """
+    if strand == "+":
+        rs, ps = rst, pst
+    else:
+        rs, ps = L - rst, L - pst
+    if (ps - rs) % 3 != 0:
+        return None
+    if s_seq[rs:rs + 3] not in starts or s_seq[ps:ps + 3] not in starts:
+        return None
+    g = rs % 3
+    # exon body: gene score contribution P_ex[u+3] - P_ex[s]; shared u
+    # cancels, so ref-minus-pred = P_ex[ps] - P_ex[rs] which is the
+    # negated integral over whichever segment only the longer ORF covers.
+    delta_ex = float(P_ex[g][ps] - P_ex[g][rs])
+    ll_r = _site_ll(float(p_start[rs]), eps_site, log_pw)
+    ll_p = _site_ll(float(p_start[ps]), eps_site, log_pw)
+    delta_site = w_site * (ll_r - ll_p)
+    ll_r_nc = _site_ll(float(p_start[rs]), eps_unclip, log_pw)
+    ll_p_nc = _site_ll(float(p_start[ps]), eps_unclip, log_pw)
+    delta_site_nc = w_site * (ll_r_nc - ll_p_nc)
+    clipped = bool(p_start[rs] >= 1.0 - eps_site
+                   or p_start[ps] >= 1.0 - eps_site)
+    return {"delta_ex": delta_ex, "delta_site": delta_site,
+            "delta_site_nc": delta_site_nc, "clipped": clipped,
+            "g": g, "rs": rs, "ps": ps}
+
+
+def audit_score_margins(seq, p_state, p_site, p_phase, shifted, pred_cds,
+                        starts, eps_site=VIT_EPS_SITE,
+                        w_site=VIT_W_SITE, w_phase=VIT_W_PHASE,
+                        site_pos_weight=VIT_SITE_POS_WEIGHT,
+                        eps_state=VIT_EPS_STATE,
+                        ov_limit=VIT_MAX_PROK_OV):
+    """Probe E: decompose same-stop start margins into exon/site/prev.
+
+    For each shifted pair, computes the exact Viterbi score difference
+    (reference start minus predicted start) broken into exon-body,
+    start-site, and overlap-adjustment components, plus a counterfactual
+    unclipped site margin. Aggregates how often the decoder's own scoring
+    actually prefers the reference start (model_pref_true) and how much
+    of the margin comes from each component.
+    """
+    L = len(seq)
+    log_pw = math.log(site_pos_weight) if site_pos_weight > 0 else 0.0
+    arrs = {st: _strand_arrays(seq, p_state, p_site, p_phase, st,
+                               w_phase, eps_state) for st in "+-"}
+    # strand-oriented upstream gene ends for overlap penalties:
+    # transcript-oriented end of each pred CDS mapped per strand
+    upends = {"+": [], "-": []}
+    for strand, s, e in pred_cds:
+        if strand == "+":
+            upends["+"].append(e)  # gene end in plus orientation
+        else:
+            upends["-"].append(L - s)  # end in minus orientation
+    for st in "+-":
+        upends[st].sort()
+
+    rows = []
+    for row in shifted:
+        strand = row["strand"]
+        s_seq, p_start, P_ex, P_cds = arrs[strand]
+        m = score_margin_pair(strand, row["rstart"], row["pstart"],
+                              row["stop"], L, s_seq, p_start, P_ex, P_cds,
+                              starts, ov_limit, w_site, eps_site, log_pw)
+        if m is None:
+            continue
+        # overlap adjustment: for each hypothesis start position x
+        # (strand-oriented), penalty of the best overlapping upstream
+        # gene end end_p in (x, x+ov_limit]: correction term
+        # -(P_cds[end_p] - P_cds[x]) - 0.5 * ov. If no overlap: 0.
+        def ov_corr(x):
+            best = 0.0
+            for end_p in upends[strand]:
+                if end_p <= x:
+                    continue
+                if end_p > x + ov_limit:
+                    break
+                ov = end_p - x
+                c = -(float(P_cds[end_p] - P_cds[x])) - 0.5 * ov
+                best = min(best, c) if best else c
+            return best
+        cr, cp = ov_corr(m["rs"]), ov_corr(m["ps"])
+        # ref score gets cr, pred gets cp; ref-minus-pred prev term
+        delta_prev = cr - cp
+        margin = m["delta_ex"] + m["delta_site"] + delta_prev
+        margin_nc = m["delta_ex"] + m["delta_site_nc"] + delta_prev
+        rows.append({"d": row["d"], "strand": strand,
+                     "delta_ex": round(m["delta_ex"], 3),
+                     "delta_site": round(m["delta_site"], 3),
+                     "delta_prev": round(delta_prev, 3),
+                     "margin": round(margin, 3),
+                     "margin_nc": round(margin_nc, 3),
+                     "clipped": m["clipped"]})
+    if not rows:
+        return {"n": 0}
+    mg = np.array([r["margin"] for r in rows])
+    mg_nc = np.array([r["margin_nc"] for r in rows])
+    dex = np.array([r["delta_ex"] for r in rows])
+    dsi = np.array([r["delta_site"] for r in rows])
+    dpr = np.array([r["delta_prev"] for r in rows])
+    return {
+        "n": len(rows),
+        # fraction where decoder scoring prefers the reference start
+        "model_pref_true": round(float((mg > 0).mean()), 4),
+        "model_pref_true_nc": round(float((mg_nc > 0).mean()), 4),
+        "mean_margin": round(float(mg.mean()), 3),
+        "mean_delta_ex": round(float(dex.mean()), 3),
+        "mean_delta_site": round(float(dsi.mean()), 3),
+        "mean_delta_prev": round(float(dpr.mean()), 3),
+        # how much of exon-vs-site tension: cases where ex and site
+        # disagree in sign, and which one wins
+        "ex_site_disagree_frac": round(float(
+            ((dex > 0) != (dsi > 0)).mean()), 4),
+        "clipped_frac": round(float(
+            np.mean([r["clipped"] for r in rows])), 4),
+        "ov_cases": int((dpr != 0).sum()),
+        "rows": rows[:300],
+    }
+
 def audit_provenance(shifted, exact, meta):
     """Probe C: split error rates by ref evidence tier / characterization."""
     def tier_of(strand, s, e):
@@ -511,6 +699,9 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--prodigal", default="auto",
                     choices=("auto", "pyrodigal", "cli", "off"))
+    ap.add_argument("--score-margins", action="store_true",
+                    help="probe E: decompose same-stop start margins "
+                         "into exact Viterbi exon/site/prev components")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -575,6 +766,18 @@ def main():
               f"med_rank_ref={tr['median_rank_ref']} "
               f"cds={tr['cds_contrast']}", flush=True)
 
+        margins = None
+        if args.score_margins:
+            margins = audit_score_margins(
+                seq, p_state, p_site, p_phase, shifted, pred_cds, starts)
+            print(f"  [E:margins] n={margins.get('n', 0)} "
+                  f"model_pref_true={margins.get('model_pref_true')} "
+                  f"(unclipped={margins.get('model_pref_true_nc')}) "
+                  f"mean_ex={margins.get('mean_delta_ex')} "
+                  f"mean_site={margins.get('mean_delta_site')} "
+                  f"mean_prev={margins.get('mean_delta_prev')} "
+                  f"clipped_frac={margins.get('clipped_frac')}", flush=True)
+
         prodi = None
         if args.prodigal != "off":
             prodi = audit_prodigal(seq, gcode, ref_cds, pred_cds,
@@ -590,7 +793,8 @@ def main():
                         "n_exact": len(exact), "n_shifted": len(shifted),
                         "ambiguous_stop": ambiguous,
                         "sd": sd, "provenance": prov,
-                        "track": tr, "prodigal": prodi}
+                        "track": tr, "prodigal": prodi,
+                        "margins": margins}
 
     if args.out:
         json.dump(report, open(args.out, "w"), indent=1)

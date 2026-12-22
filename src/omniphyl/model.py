@@ -782,6 +782,15 @@ class OmniPhylPredictor:
         model_path = Path(model_path)
         ckpt = torch.load(model_path, map_location="cpu",
                           weights_only=False)
+        # bundled checkpoints nest the stage-1 and refiner checkpoints
+        # under separate keys (scripts/bundle_tol_ckpt.py); legacy flat
+        # bundles carry a "refiner" key alongside the stage-1 fields.
+        if isinstance(ckpt, dict) and "stage1" in ckpt:
+            self.refiner_ckpt = ckpt.get("refiner")
+            ckpt = ckpt["stage1"]
+        else:
+            self.refiner_ckpt = (ckpt.get("refiner")
+                                 if isinstance(ckpt, dict) else None)
         self.ckpt = ckpt
         self.vocab: dict[str, dict] = ckpt["vocab"]
         self.all_targets: list[str] = ckpt.get("targets", RANKS)

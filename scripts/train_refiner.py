@@ -43,7 +43,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import (DataLoader, Dataset,
+from torch.utils.data import (DataLoader, Dataset, Sampler,
                               WeightedRandomSampler)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,9 +74,16 @@ import torch.distributed as dist
 # essentially local (<=1 bp context) so the site heads learn exact
 # boundary placement. L_peak then adds the explicit argmax-at-site
 # supervision the plateau erased.
-SITE_SIGMA = 0.75
+# v3 (plan sec 5.2): exact binary site targets + calibrated weights.
+# Balanced CDS-stratified sampling fixes class imbalance directly, so
+# flat state weights replace v2's distorting 2.5x intron up-weighting;
+# pos_weight 4.0 (down from 12.0) matches the true positive mass of
+# 1-bp binary impulses. Both travel in the checkpoint config so the
+# decoder's Bayes calibration reads the training-time values.
+SITE_POS_WEIGHT = 4.0
+INTERGENIC_SITE_W = 0.15
 # state CE class weights: intergenic, CDS+, int+, CDS-, int-, rna, dual
-STATE_W = torch.tensor([1.0, 1.5, 2.5, 1.5, 2.5, 1.0, 2.0])
+STATE_W = torch.tensor([1.0] * 7)
 
 
 # ----------------------------------------------------------- labels ----
@@ -199,8 +206,12 @@ def build_refiner_labels(rows, L, rna_ivs=()):
         seg = state[s:e]
         seg[nocds[s:e]] = ST_INT_P if plus else ST_INT_M
     for s, e in rna_ivs:
-        seg = state[max(s, 0):min(e, L)]
-        seg[nocds[max(s, 0):min(e, L)]] = ST_RNA
+        # B16: RNA labels only where the base is intergenic -- never
+        # overwrite intron states, or intronic snoRNAs/miRNAs/lncRNAs
+        # would punch holes inside protein-coding introns
+        lo, hi = max(s, 0), min(e, L)
+        seg = state[lo:hi]
+        seg[(state[lo:hi] == ST_INTERGENIC)] = ST_RNA
     site = np.zeros((N_SITES, L), np.float32)
     phase = np.full(L, -1, np.int64)
     for (_tx, strand), ivs in sorted(
@@ -228,10 +239,9 @@ def build_refiner_labels(rows, L, rna_ivs=()):
             for i in range(len(ivs) - 1):
                 site[S_DON_M, ivs[i + 1][0] - 1] = 1.0
                 site[S_ACC_M, ivs[i][1]] = 1.0
-    # sigma=0.75 gaussian smoothing on site impulses (see SITE_SIGMA)
-    k = np.exp(-0.5 * (np.arange(-9, 10) / SITE_SIGMA) ** 2)
-    k /= k.max()
-    site = np.stack([np.convolve(ch, k, mode="same") for ch in site])
+    # exact 1-bp binary site impulses (B5): no Gaussian smoothing --
+    # the +-1 bp shoulders fought the peak-localization loss and made
+    # logit(p) - log(pos_weight) calibration inexact.
     return state, site.astype(np.float32), phase.astype(np.int8)
 
 
@@ -295,11 +305,19 @@ class RefinerChunks(Dataset):
     OOM multi-genome corpora; this form is ~9 B/bp."""
 
     def __init__(self, items, w_ev=0.25, p_no_ev=0.25, seed=0,
-                 cond_aug=False, chunk=CHUNK, chunk_stride=CHUNK_STRIDE):
+                 cond_aug=False, chunk=CHUNK, chunk_stride=CHUNK_STRIDE,
+                 p_drop_s1=0.30, val_mode=False):
         self.items = items
         self.w_ev = w_ev
         self.p_no_ev = p_no_ev
         self.seed = seed
+        self.epoch = 0
+        self.val_mode = val_mode
+        # Stage-1 track dropout (plan sec 5.2.4): on p_drop_s1 of
+        # training chunks zero input channels 5..19 + cond dims 4:8 so
+        # the refiner learns standalone DNA discrimination and never
+        # becomes a passthrough for noisy Stage-1 tracks. 0 on val.
+        self.p_drop_s1 = p_drop_s1
         self.chunk = int(chunk)
         # cond_aug: training-only cond regularization ("regularize"
         # cond_mode). Inference/val items see the unmodified vector.
@@ -308,13 +326,48 @@ class RefinerChunks(Dataset):
         # item[7] is the genome id used by --balance-genomes; items
         # without one fall back to their own index (never mixed).
         self.chunk_gid = []
+        # stratum per chunk for CDS-stratified sampling (B1): cds
+        # (>=1 CDS base), intron_only (no CDS, >=1 intron base),
+        # intergenic (rest)
+        self.chunk_stratum = []
         for i, it in enumerate(items):
             gid = it[7] if len(it) > 7 else i
+            state = it[2]
+            # B2 span holdout: item index 9 may carry a (s, e) span
+            # held out for validation on single-contig genomes. Train
+            # mode drops chunks overlapping the span +/- a 1-chunk
+            # buffer; val mode keeps only chunks overlapping it.
+            vspan = it[9] if len(it) > 9 else None
             for a in _chunk_starts(len(it[0]), self.chunk,
                                    chunk_stride):
-                self.chunks.append(
-                    (i, a, min(a + self.chunk, len(it[0]))))
+                b = min(a + self.chunk, len(it[0]))
+                if vspan is not None:
+                    vs, ve = vspan
+                    overlaps = a < ve and b > vs
+                    in_buffer = (a < ve + self.chunk
+                                 and b > vs - self.chunk)
+                    if self.val_mode and not overlaps:
+                        continue
+                    if not self.val_mode and in_buffer:
+                        continue
+                self.chunks.append((i, a, b))
                 self.chunk_gid.append(gid)
+                seg = state[a:b]
+                if ((seg == ST_CDS_P) | (seg == ST_CDS_M)
+                        | (seg == ST_DUAL)).any():
+                    st = "cds"
+                elif ((seg == ST_INT_P) | (seg == ST_INT_M)).any():
+                    st = "intron_only"
+                else:
+                    st = "intergenic"
+                self.chunk_stratum.append(st)
+
+    def set_epoch(self, ep):
+        """B7: per-epoch reseeding of stochastic augmentations so the
+        dropout/cond-jitter draws differ across epochs but stay
+        deterministic per (seed, epoch, chunk_idx) regardless of
+        DataLoader worker partitioning."""
+        self.epoch = ep
 
     def __len__(self):
         return len(self.chunks)
@@ -322,20 +375,39 @@ class RefinerChunks(Dataset):
     def __getitem__(self, i):
         it, lo, hi = self.chunks[i]
         seq, bw, state, sites, phase, cond, tr = self.items[it][:7]
+        extra = (self.items[it][8] if len(self.items[it]) > 8
+                 else {"pairs": [], "compete": []})
+        # chunk-local coordinates for exact intron pairs and
+        # competing-start sets; only fully-inside entries survive
+        pairs = [(d - lo, a - lo, plus)
+                 for d, a, plus in extra["pairs"]
+                 if lo <= d < hi and lo <= a < hi]
+        compete = []
+        for s0, cands, plus in extra["compete"]:
+            inside = [c - lo for c in cands if lo <= c < hi]
+            if len(inside) >= 2 and (s0 - lo) in inside:
+                compete.append((s0 - lo, inside, plus))
         x = build_refiner_inputs(seq, None, lo, hi, self.w_ev,
                                  tracks=tr, bin_width=bw)
-        # per-index RNG: identical evidence-dropout decisions regardless
-        # of DataLoader worker partitioning; zeroing post-interp is
+        # per-(epoch, index) RNG: identical decisions regardless of
+        # DataLoader worker partitioning; zeroing post-interp is
         # identical to interpolating a zeroed track
-        if np.random.default_rng(self.seed + i).random() < self.p_no_ev:
+        rng = np.random.default_rng(
+            (self.seed * 1_000_003) + self.epoch * 65_537 + i)
+        if rng.random() < self.p_no_ev:
             x[20:22] = 0.0
+        if self.p_drop_s1 > 0.0 and rng.random() < self.p_drop_s1:
+            x[5:20] = 0.0
+            cond = np.array(cond, dtype=np.float32, copy=True)
+            cond[4:8] = 0.0
         if self.cond_aug:
             # regularize mode: prevent FiLM from keying on the exact
             # cond vectors of the small training corpus. p=0.3 fully
             # unconditioned; otherwise independently mask the
             # rank-confidence block (dims 12:20, the genome-identity
             # leak) and jitter the continuous track-stat dims.
-            rng = np.random.default_rng(self.seed * 7919 + i + 31)
+            rng = np.random.default_rng(
+                self.seed * 7919 + self.epoch * 131 + i + 31)
             cond = np.array(cond, dtype=np.float32, copy=True)
             if rng.random() < 0.30:
                 cond[:] = 0.0
@@ -361,20 +433,58 @@ class RefinerChunks(Dataset):
             # the pad; site pad = no sites outside the contig.
             pad = self.chunk - (hi - lo)
             x = np.pad(x, ((0, 0), (0, pad)))
-            ys = np.pad(ys, (0, pad), constant_values=ST_INTERGENIC)
+            # B3: pad state with -100 (ignore_index) so the tail mask
+            # contributes no gradient anywhere; padded bases are
+            # excluded from site/pair/peak/compete losses via the
+            # valid mask derived in refiner_loss
+            ys = np.pad(ys, (0, pad), constant_values=-100)
             yt = np.pad(yt, ((0, 0), (0, pad)))
             yph = np.pad(yph, (0, pad), constant_values=-100)
         return (torch.from_numpy(x), torch.from_numpy(cond),
                 torch.from_numpy(ys), torch.from_numpy(yt),
-                torch.from_numpy(yph))
+                torch.from_numpy(yph), pairs, compete)
+
+
+class DistributedWeightedSampler(Sampler):
+    """Per-rank weighted multinomial sampler (B1).
+
+    Same deterministic pattern as train_omniphyl.GroupTempSampler:
+    each rank draws n_per_rank indices WITH replacement from a
+    per-(epoch, rank) torch.Generator seed, so epochs differ but
+    DataLoader worker partitioning cannot change the draw. Active for
+    world == 1 as well so single-process and DDP runs share the exact
+    same sampling logic.
+    """
+
+    def __init__(self, weights, num_replicas=1, rank=0, seed=0):
+        self.weights = weights
+        self.n = len(weights) // num_replicas
+        self.rank, self.seed = rank, seed
+        self.epoch = 0
+
+    def set_epoch(self, e):
+        self.epoch = e
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(
+            self.seed + self.epoch * 131 + self.rank * 7919)
+        yield from torch.multinomial(
+            self.weights, self.n, replacement=True,
+            generator=g).tolist()
+
+    def __len__(self):
+        return self.n
 
 
 def _chunk_collate(batch):
     """Uniform torch.stack collate (items are already fixed-size,
-    but this avoids default_collate's shared-memory resize path)."""
-    x, cond, ys, yt, yph = zip(*batch)
+    but this avoids default_collate's shared-memory resize path).
+    pairs/compete are ragged python structures -> passed through as
+    per-batch-item lists."""
+    x, cond, ys, yt, yph, pairs, compete = zip(*batch)
     return (torch.stack(x), torch.stack(cond),
-            torch.stack(ys), torch.stack(yt), torch.stack(yph))
+            torch.stack(ys), torch.stack(yt), torch.stack(yph),
+            list(pairs), list(compete))
 
 
 def _rc_rows(rows, L):
@@ -386,6 +496,78 @@ def _rc_rows(rows, L):
     return [(tx, flip.get(strand, strand), (L - e, L - s))
             for tx, strand, (s, e) in rows]
 
+
+
+def _intron_pairs(rows):
+    """Exact annotated intron (donor, acceptor, plus) triples in label
+    site conventions: + donor at intron start, acceptor at intron
+    end-1; - donor at intron end-1, acceptor at intron start."""
+    by_tx = defaultdict(list)
+    for tx, strand, (s, e) in rows:
+        by_tx[(tx, strand)].append((s, e))
+    out = []
+    for (_tx, strand), ivs in by_tx.items():
+        ivs = sorted(ivs)
+        plus = strand == "+"
+        for i in range(len(ivs) - 1):
+            d = ivs[i][1] if plus else ivs[i + 1][0] - 1
+            a = (ivs[i + 1][0] - 1) if plus else ivs[i][1]
+            out.append((d, a, plus))
+    return out
+
+
+def _competing_starts(seq, rows, starts, stops, rad: int = 150):
+    """(s0, candidates, plus) start-competition sets per transcript.
+
+    For every annotated start s0, walk in-frame +-rad bp in transcript
+    orientation, stopping upstream at the first in-frame stop codon
+    and downstream at the first in-frame stop or contig end. Every
+    valid start codon in that window (incl. s0) is a competitor --
+    exactly the set the decoder's ORF scan would compare.
+    """
+    L = len(seq)
+    out = []
+    for tx, strand, ivs in sorted(rows_keyed(rows)):
+        plus = strand == "+"
+        ivs = sorted(ivs)
+        s0 = ivs[0][0] if plus else ivs[-1][1] - 1
+
+        def codon_at(x):
+            """codon whose transcript-strand start is x."""
+            if plus:
+                return seq[x:x + 3] if 0 <= x <= L - 3 else ""
+            return revcomp(seq[x - 2:x + 1]) if 2 <= x < L else ""
+
+        # scan upstream (transcript orientation)
+        lo = s0
+        x = s0 - 3
+        while x >= max(0, s0 - rad):
+            if codon_at(x) in stops:
+                break
+            lo = x
+            x -= 3
+        # scan downstream
+        hi = s0
+        x = s0 + 3
+        while x <= min(L - 3, s0 + rad):
+            if codon_at(x) in stops:
+                break
+            hi = x
+            x += 3
+        cands = [x for x in range(lo, hi + 1, 3)
+                 if codon_at(x) in starts]
+        if s0 not in cands and codon_at(s0) in starts:
+            cands.append(s0)
+        out.append((s0, sorted(set(cands)), plus))
+    return out
+
+
+def rows_keyed(rows):
+    """(tx, strand, ivs) triples iterable for _competing_starts."""
+    by_tx = defaultdict(list)
+    for tx, strand, (s, e) in rows:
+        by_tx[(tx, strand)].append((s, e))
+    return [(tx, strand, ivs) for (tx, strand), ivs in by_tx.items()]
 
 def _make_items(res_pkl: dict, labels_by_seqid: dict, gcode: int,
                 w_ev: float = 0.25, include_rc=True,
@@ -409,22 +591,37 @@ def _make_items(res_pkl: dict, labels_by_seqid: dict, gcode: int,
         res, seq = results[cid], seqs[cid].upper()
         state, site, phase = build_refiner_labels(
             lab["rows"], len(seq), lab.get("rna", ()))
-        cond = apply_cond_mode(build_contig_cond(res, seq, gcode),
+        # B6: per-contig code -- a mitochondrion/plasmid inside a
+        # multi-replicon assembly must condition on its own code,
+        # not the majority nuclear one
+        cg = getattr(res, "gcode", None) or res_pkl.get("gcode", gcode)
+        cond = apply_cond_mode(build_contig_cond(res, seq, cg),
                                cond_mode)
         bw = res.bin_width
+        c_stops = _gcode_stops(cg)
+        c_starts = set(GCODE_STARTS.get(cg, ("ATG",)))
+        pairs = _intron_pairs(lab["rows"])
+        compete = _competing_starts(seq, lab["rows"], c_starts,
+                                    c_stops)
         items.append((seq, bw, state.astype(np.uint8),
                       _site_coords(site), phase, cond,
-                      _stage1_tracks(res, w_ev), gid))
+                      _stage1_tracks(res, w_ev), gid,
+                      {"pairs": pairs, "compete": compete}))
         groups.append(cid)
         if include_rc:
             res_rc = revcomp_result(res)
+            rows_rc = _rc_rows(lab["rows"], len(seq))
             st_rc, si_rc, ph_rc = build_refiner_labels(
-                _rc_rows(lab["rows"], len(seq)), len(seq),
+                rows_rc, len(seq),
                 [(len(seq) - e, len(seq) - s)
                  for s, e in lab.get("rna", ())])
             items.append((revcomp(seq), bw, st_rc.astype(np.uint8),
                           _site_coords(si_rc), ph_rc, cond,
-                          _stage1_tracks(res_rc, w_ev), gid))
+                          _stage1_tracks(res_rc, w_ev), gid,
+                          {"pairs": _intron_pairs(rows_rc),
+                           "compete": _competing_starts(
+                               revcomp(seq), rows_rc,
+                               c_starts, c_stops)}))
             groups.append(cid)
     return items, groups
 
@@ -432,26 +629,46 @@ def _make_items(res_pkl: dict, labels_by_seqid: dict, gcode: int,
 # ------------------------------------------------------------- loss ----
 
 def refiner_loss(sl, tl, pl, y_state, y_site, y_phase,
-                 min_intron=35, max_intron=5000):
-    """L = L_state + L_site + 0.5*L_pair + L_peak + 0.5*L_phase_cls."""
-    L_state = F.cross_entropy(sl, y_state,
+                 pairs=None, compete=None,
+                 pos_weight: float = SITE_POS_WEIGHT,
+                 intergenic_w: float = INTERGENIC_SITE_W):
+    """L = L_state + L_site + 0.5*L_pair + L_peak + 0.5*L_compete
+           + 0.5*L_phase_cls.
+
+    ``pairs``: per-batch-item lists of exact annotated intron
+    (donor, acceptor, plus) positions in chunk coords (B4). ``compete``:
+    per-batch-item lists of (s0, [candidates], plus) competing-start
+    sets in chunk coords (B5 unified start loss). When ``pairs`` is
+    None the legacy window-max heuristic is used as fallback.
+    """
+    # B3: padded tail bases carry y_state == -100; they are excluded
+    # from every loss term (state CE via ignore_index, the rest via
+    # the valid mask)
+    valid = (y_state != -100).float()
+    L_state = F.cross_entropy(sl, y_state, ignore_index=-100,
                               weight=STATE_W.to(sl.device))
-    # focal BCE on sites, masked to +-500 bp around annotated sequence
-    m = (y_state != ST_INTERGENIC).float()[:, None, :]
-    m = F.max_pool1d(m, 1001, stride=1, padding=500)
+    # soft intergenic negatives: full weight within +-500 bp of
+    # annotated sequence, reduced weight (not zero) far from genes so
+    # intergenic TEs/decoys get explicit negative site supervision
+    near = (y_state != ST_INTERGENIC).float()[:, None, :]
+    near = F.max_pool1d(near, 1001, stride=1, padding=500)
+    valid_bc = valid[:, None, :]
+    m = torch.where(near > 0, torch.ones_like(near),
+                    torch.full_like(near, intergenic_w)) * valid_bc
     p = torch.sigmoid(tl)
     pt = p * y_site + (1.0 - p) * (1.0 - y_site)
-    # pos_weight 12 (was 50): with sharp sigma=0.75 targets the true
-    # positive mass is ~1 bp per site, and 50 pushed the whole head
-    # toward saturation -- every motif lit up as a confident boundary.
     bce = F.binary_cross_entropy_with_logits(
         tl, y_site, reduction="none", pos_weight=torch.tensor(
-            12.0, device=tl.device))
+            pos_weight, device=tl.device))
     L_site = (bce * (1.0 - pt).clamp(min=0) ** 2
               * m).sum() / m.sum().clamp(min=1.0) / N_SITES
-    L_pair = _phase_loss(tl, y_site, min_intron, max_intron)
+    L_pair = (_pair_loss_exact(tl, pairs, valid)
+              if pairs is not None
+              else _phase_loss(tl, y_site, 35, 5000))
     L_peak = _peak_loss(tl, y_site)
     L = L_state + L_site + 0.5 * L_pair + L_peak
+    if compete is not None:
+        L = L + 0.5 * _orf_start_loss(tl, compete)
     # skip the term when the chunk carries no phase targets at all:
     # CE over an all-ignored batch returns NaN (pure-intergenic chunks
     # are common, and AMP's scaler silently drops the whole update)
@@ -459,6 +676,58 @@ def refiner_loss(sl, tl, pl, y_state, y_site, y_phase,
         L = L + 0.5 * F.cross_entropy(
             pl, y_phase, ignore_index=-100)
     return L
+
+
+def _pair_loss_exact(tl, pairs, valid):
+    """Exact donor-acceptor co-firing on annotated intron pairs (B4).
+
+    Replaces the v2 window-max heuristic: for every true intron
+    (d, a) fully inside the chunk, both ends of THE SAME intron must
+    fire jointly. Removes the hardcoded max_intron=5000 cap that
+    silently skipped long introns.
+    """
+    losses = []
+    Lc = tl.shape[-1]
+    for b, rows in enumerate(pairs):
+        for d, a, plus in rows:
+            if not (0 <= d < Lc and 0 <= a < Lc):
+                continue
+            if valid is not None and (
+                    valid[b, d] == 0 or valid[b, a] == 0):
+                continue
+            don_ch = S_DON_P if plus else S_DON_M
+            acc_ch = S_ACC_P if plus else S_ACC_M
+            losses.append(1.0 - torch.sigmoid(tl[b, don_ch, d])
+                          * torch.sigmoid(tl[b, acc_ch, a]))
+    if not losses:
+        return tl.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def _orf_start_loss(tl, compete):
+    """Unified competing-start cross-entropy (B5, all kingdoms).
+
+    For each annotated start s0 with in-ORF competitor set C (len>=2),
+    softmax CE over the channel's start logits restricted to C with
+    the target index of s0. One term forces the refiner to read
+    Shine-Dalgarno, Kozak context, non-ATG starts, and operon
+    boundaries end-to-end instead of memorizing organism-specific
+    heuristics.
+    """
+    losses = []
+    for b, rows in enumerate(compete):
+        for s0, cands, plus in rows:
+            if len(cands) < 2 or s0 not in cands:
+                continue
+            ch = S_START_P if plus else S_START_M
+            idx = torch.tensor(sorted(cands), device=tl.device)
+            logits = tl[b, ch, idx][None]
+            tgt = int(sorted(cands).index(s0))
+            losses.append(F.cross_entropy(
+                logits, torch.tensor([tgt], device=tl.device)))
+    if not losses:
+        return tl.sum() * 0.0
+    return torch.stack(losses).mean()
 
 
 def _phase_loss(tl, y_site, min_intron, max_intron):
@@ -536,18 +805,52 @@ def _peak_acc(tl, y_site, half=6):
     return ok / max(n, 1)
 
 
+def _nuc_counts(sl, y_state):
+    """(tp, fp, fn) for nucleotide CDS prediction incl. ST_DUAL.
+
+    ST_DUAL counts as CDS on both sides -- antisense-overlapped bases
+    must not be scored as non-coding (B2). Padded -100 positions are
+    excluded.
+    """
+    pred = sl.argmax(1)
+    cds = (ST_CDS_P, ST_CDS_M, ST_DUAL)
+    p = torch.zeros_like(pred, dtype=torch.bool)
+    t = torch.zeros_like(y_state, dtype=torch.bool)
+    for s in cds:
+        p = p | (pred == s)
+        t = t | (y_state == s)
+    t = t & (y_state != -100)
+    p = p & (y_state != -100)
+    tp = int((p & t).sum())
+    fp = int((p & ~t).sum())
+    fn = int((~p & t).sum())
+    return tp, fp, fn
+
+
 def _nuc_f1(sl, y_state):
     """Nucleotide CDS F1: predicted CDS+/- vs labelled CDS+/-."""
-    pred = sl.argmax(1)
-    p = (pred == ST_CDS_P) | (pred == ST_CDS_M)
-    t = (y_state == ST_CDS_P) | (y_state == ST_CDS_M)
-    tp = (p & t).sum().item()
-    fp = (p & ~t).sum().item()
-    fn = (~p & t).sum().item()
+    tp, fp, fn = _nuc_counts(sl, y_state)
     f1 = 2 * tp / max(2 * tp + fp + fn, 1)
     sn = tp / max(tp + fn, 1)
     sp = tp / max(tp + fp, 1)
     return f1, sn, sp
+
+
+def _start_compete_acc(tl, compete):
+    """Fraction of annotated starts whose start-logit argmax within
+    the competing set lands exactly on the annotated position."""
+    n = ok = 0
+    for b, rows in enumerate(compete):
+        for s0, cands, plus in rows:
+            if len(cands) < 2 or s0 not in cands:
+                continue
+            ch = S_START_P if plus else S_START_M
+            idx = sorted(cands)
+            am = int(torch.tensor(
+                [float(tl[b, ch, c]) for c in idx]).argmax())
+            n += 1
+            ok += int(idx[am] == s0)
+    return ok / max(n, 1)
 
 
 def _split_items(tr_pairs, val_pairs, val_seqids, val_frac, seed):
@@ -572,12 +875,61 @@ def _split_items(tr_pairs, val_pairs, val_seqids, val_frac, seed):
         tr_pairs = [(it, g) for it, g in tr_pairs
                     if g not in val_seqids]
     if not val_pairs:
-        groups = sorted({g for _it, g in tr_pairs})
-        idx = np.random.default_rng(seed).permutation(len(groups))
-        n_val = max(1, int(len(groups) * val_frac))
-        held = {groups[i] for i in idx[:n_val]}
-        val_pairs = [(it, g) for it, g in tr_pairs if g in held]
-        tr_pairs = [(it, g) for it, g in tr_pairs if g not in held]
+        # B2: per-genome deterministic holdout -- never hold out a
+        # genome's only contig. Multi-contig genomes hold out the
+        # smallest contig covering >=10% of the genome's bases (or the
+        # largest when none reaches 10%); single-contig genomes hold
+        # out one contiguous 10% span whose position is a deterministic
+        # hash of the seqid. Span-holdout items enter BOTH pools with
+        # the span annotated at index 9; RefinerChunks filters chunks
+        # by val_mode so train/val never share a base.
+        by_gid = defaultdict(list)
+        for it, g in tr_pairs:
+            gid = it[7] if len(it) > 7 else 0
+            by_gid[gid].append((it, g))
+        out_tr, out_val = [], []
+        for gid, pairs in sorted(by_gid.items()):
+            contigs = sorted({g for _it, g in pairs})
+            total_bp = sum(len(it[0]) for it, g in pairs
+                           if not g.endswith("\x00rc"))
+            # items come in fwd+rc pairs per contig; measure bp once
+            # per contig using the first item seen for it
+            seen, bp_of = set(), {}
+            for it, g in pairs:
+                if g not in seen:
+                    seen.add(g)
+                    bp_of[g] = len(it[0])
+            total_bp = sum(bp_of.values()) or 1
+            if len(contigs) > 1:
+                big = [c for c in contigs
+                       if bp_of[c] >= 0.10 * total_bp]
+                # deterministic: smallest qualifying contig, else the
+                # largest contig overall
+                held = (min(big, key=lambda c: bp_of[c]) if big
+                        else max(contigs, key=lambda c: bp_of[c]))
+                for it, g in pairs:
+                    (out_val if g == held else out_tr).append(it)
+            else:
+                # single contig: contiguous 10% span at a
+                # seqid-deterministic offset inside the middle 80%
+                g0 = contigs[0]
+                L = bp_of[g0]
+                span = max(int(0.10 * L), 1)
+                # crc32 is stable across processes (hash() is salted);
+                # the span sits inside the middle 80% of the contig
+                import zlib
+                frac = zlib.crc32((str(gid) + ":" + g0).encode()) / 2**32
+                lo = int(0.1 * L)
+                hi = max(int(0.9 * L) - span, lo)
+                off = lo + int(frac * max(hi - lo, 0))
+                off = min(max(off, 0), max(L - span, 0))
+                vspan = (off, off + span)
+                for it, g in pairs:
+                    it9 = tuple(it) + (vspan,)
+                    out_tr.append(it9)
+                    out_val.append(it9)
+        tr_pairs = [(it, None) for it in out_tr]
+        val_pairs = [(it, None) for it in out_val]
     return ([it for it, _g in tr_pairs],
             [it for it, _g in val_pairs])
 
@@ -885,30 +1237,35 @@ def main():
     trn_kw = dict(batch_size=args.batch_size,
                   num_workers=args.num_workers,
                   collate_fn=_chunk_collate)
-    if world > 1:
-        trn_sampler = DistributedSampler(trn_ds, num_replicas=world,
-                                         rank=rank, shuffle=True,
-                                         seed=args.seed)
-        trn = DataLoader(trn_ds, sampler=trn_sampler, **trn_kw)
-    elif args.balance_genomes:
-        # inverse-chunk-count weighting per genome: an 11k-chunk
-        # L. major can no longer supply 25% of gradient steps while a
-        # 0.8k-chunk Halobacterium supplies ~2%
-        from collections import Counter
-        cnt = Counter(trn_ds.chunk_gid)
-        w = torch.tensor([1.0 / cnt[g] for g in trn_ds.chunk_gid],
-                         dtype=torch.double)
-        trn = DataLoader(trn_ds,
-                         sampler=WeightedRandomSampler(
-                             w, num_samples=len(trn_ds),
-                             replacement=True),
-                         **trn_kw)
-    else:
-        trn = DataLoader(trn_ds, shuffle=True, **trn_kw)
+    # B1: CDS-stratified per-genome sampling. Every genome contributes
+    # equal total weight regardless of assembly size; within a genome
+    # the weight splits 0.60 cds / 0.20 intron_only / 0.20 intergenic
+    # (renormalized over present strata -- prokaryotes have no
+    # intron_only stratum so they get 0.75/0.25). Eliminates both the
+    # genome-size imbalance and the ~90% pure-intergenic waste on
+    # large eukaryotes while retaining negative supervision.
+    from collections import Counter
+    strat_w = {"cds": 0.60, "intron_only": 0.20, "intergenic": 0.20}
+    cells = Counter(zip(trn_ds.chunk_gid, trn_ds.chunk_stratum))
+    genomes = sorted(set(trn_ds.chunk_gid))
+    per_cell = {}
+    for g in genomes:
+        present = [s for s in strat_w if (g, s) in cells]
+        tot = sum(strat_w[s] for s in present)
+        for s in present:
+            per_cell[(g, s)] = strat_w[s] / tot / cells[(g, s)]
+    weights = torch.tensor(
+        [per_cell[(g, s)] / len(genomes)
+         for g, s in zip(trn_ds.chunk_gid, trn_ds.chunk_stratum)],
+        dtype=torch.double)
+    trn_sampler = DistributedWeightedSampler(
+        weights, num_replicas=world, rank=rank, seed=args.seed)
+    trn = DataLoader(trn_ds, sampler=trn_sampler, **trn_kw)
     val = DataLoader(RefinerChunks(val_items, args.evidence_weight,
                                    p_no_ev=0.0, seed=args.seed,
                                    chunk=chunk,
-                                   chunk_stride=chunk_stride),
+                                   chunk_stride=chunk_stride,
+                                   p_drop_s1=0.0, val_mode=True),
                      batch_size=args.batch_size,
                      collate_fn=_chunk_collate)
     if is_main:
@@ -920,7 +1277,8 @@ def main():
     refiner = OmniPhylRefiner(**{
         k: arch[k] for k in ("hidden", "dilations", "rnn_pool",
                              "tfm_pool", "tfm_layers", "nhead",
-                             "n_phase")}).to(device)
+                             "n_phase", "tfm_pos_enc")
+        if k in arch}).to(device)
     refiner.cond_mode = args.cond_mode
     refiner.chunk, refiner.chunk_stride = chunk, chunk_stride
     if world > 1:
@@ -951,12 +1309,25 @@ def main():
             print(f"resumed {rp} at epoch {start_ep} "
                   f"(best nucF1 {best_f1:.3f})", flush=True)
 
+    # B7: 1-epoch linear warmup then cosine decay to ~0 over the
+    # remaining epochs; step per-batch.
+    steps_per_ep = max(1, len(trn))
+    warmup_steps = steps_per_ep
+    total_steps = steps_per_ep * max(1, args.epochs - start_ep)
+
+    def _lr_at(step):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        t = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return 0.5 * (1.0 + math.cos(math.pi * min(t, 1.0)))
+
     for ep in range(start_ep, args.epochs):
         if world > 1:
             trn_sampler.set_epoch(ep)
+        trn_ds.set_epoch(ep)
         refiner.train()
         tot, nb = 0.0, 0
-        for x, cond, y_state, y_site, y_phase in trn:
+        for x, cond, y_state, y_site, y_phase, pairs, compete in trn:
             x, cond = x.to(device), cond.to(device)
             y_state, y_site = y_state.to(device), y_site.to(device)
             y_phase = y_phase.to(device)
@@ -964,39 +1335,75 @@ def main():
             with actx():
                 sl, tl, pl = refiner(x, cond)
                 loss = refiner_loss(sl, tl, pl, y_state, y_site,
-                                    y_phase)
+                                    y_phase, pairs=pairs,
+                                    compete=compete)
             scaler.scale(loss).backward()
+            # B7: warmup+cosine LR + grad clipping against the rare
+            # exploding batch (site losses are spiky on sparse chunks)
+            lr_scale = _lr_at((ep - start_ep) * steps_per_ep + nb)
+            for g in opt.param_groups:
+                g["lr"] = args.lr * lr_scale
+            if amp_dtype == torch.float16:
+                scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
             tot += float(loss.detach())
             nb += 1
         refiner.eval()
-        f1s, vloss, pacc = [], [], []
+        # B2: per-genome accumulated TP/FP/FN -> macro-averaged nucF1,
+        # so a giant L. major val contig can't dominate the checkpoint
+        # selection metric. val batches are contiguous chunks of the
+        # dataset in order (no shuffle), so batch bi covers dataset
+        # chunk indices [bi*bs, (bi+1)*bs).
+        vloss, pacc, cacc = [], [], []
+        per_gid = defaultdict(lambda: [0, 0, 0])  # gid -> [tp, fp, fn]
+        val_gids = val.dataset.chunk_gid
+        bs = args.batch_size
         with torch.no_grad():
-            for x, cond, y_state, y_site, y_phase in val:
+            for bi, (x, cond, y_state, y_site, y_phase, pairs, compete) \
+                    in enumerate(val):
                 x, cond = x.to(device), cond.to(device)
                 y_state, y_site = y_state.to(device), y_site.to(device)
                 y_phase = y_phase.to(device)
                 with actx():
                     sl, tl, pl = refiner(x, cond)
                     vloss.append(float(refiner_loss(
-                        sl, tl, pl, y_state, y_site, y_phase)))
-                f1s.append(_nuc_f1(sl.float().cpu(), y_state.cpu()))
+                        sl, tl, pl, y_state, y_site, y_phase,
+                        pairs=pairs, compete=compete)))
+                slc, ysc = sl.float().cpu(), y_state.cpu()
+                for j in range(slc.shape[0]):
+                    g = val_gids[min(bi * bs + j, len(val_gids) - 1)]
+                    tp, fp, fn = _nuc_counts(
+                        slc[j:j + 1], ysc[j:j + 1])
+                    acc = per_gid[g]
+                    acc[0] += tp
+                    acc[1] += fp
+                    acc[2] += fn
                 pacc.append(_peak_acc(tl.float().cpu(),
                                       y_site.cpu()))
-        f1 = float(np.mean([f[0] for f in f1s]))
-        sn = float(np.mean([f[1] for f in f1s]))
-        sp = float(np.mean([f[2] for f in f1s]))
+                cacc.append(_start_compete_acc(tl.float().cpu(),
+                                               compete))
+        f1_per = [2 * c[0] / max(2 * c[0] + c[1] + c[2], 1)
+                  for c in per_gid.values()]
+        f1 = float(np.mean(f1_per)) if f1_per else 0.0
+        sn = sp = 0.0  # per-genome sn/sp folded into the macro F1
         pk = float(np.mean(pacc)) if pacc else 0.0
+        ck_acc = float(np.mean(cacc)) if cacc else 0.0
+        # B2: checkpoint selection balances structure (nucF1) with
+        # exact start placement -- the prokaryotic-start failure mode
+        # nucF1 alone is blind to
+        sel = 0.5 * f1 + 0.5 * ck_acc
         if is_main:
             print(f"ep {ep + 1}: train {tot / max(nb, 1):.4f} "
                   f"val {np.mean(vloss):.4f} nucF1 {f1:.3f} "
-                  f"peakAcc {pk:.3f} (sn {sn:.3f} sp {sp:.3f})",
+                  f"peakAcc {pk:.3f} compAcc {ck_acc:.3f} "
+                  f"sel {sel:.3f}",
                   flush=True)
-        if f1 > best_f1:
-            best_f1, best_sd = f1, {k: v.detach().cpu().clone()
-                                    for k, v in
-                                    raw.state_dict().items()}
+        if sel > best_f1:
+            best_f1, best_sd = sel, {k: v.detach().cpu().clone()
+                                     for k, v in
+                                     raw.state_dict().items()}
         if is_main:
             torch.save({"model": raw.state_dict(),
                         "opt": opt.state_dict(),
@@ -1011,6 +1418,11 @@ def main():
         return
     if best_sd is not None:
         raw.load_state_dict(best_sd)
+    # decoder calibration constants travel with the checkpoint (v3):
+    # the decoder reads them instead of the v2-hardcoded module
+    # constants, so training/decode can never drift apart again
+    raw.train_site_pos_weight = SITE_POS_WEIGHT
+    raw.train_state_w = [float(w) for w in STATE_W]
     save_refiner(raw, args.out,
                  extra={"nuc_f1": best_f1, "epochs": args.epochs,
                         "cond_mode": args.cond_mode,

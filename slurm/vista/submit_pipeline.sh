@@ -17,6 +17,8 @@ if [[ -z $ACCT ]]; then
 fi
 command -v qlimits >/dev/null && qlimits -A "$ACCT" || true
 
+# NOTE: 06 (Phase 0 forensics) is independent of the training chain;
+# run it standalone: sbatch -A $TACC_PROJECT slurm/vista/06_phase0_diag.sbatch
 STAGES=${STAGES:-"00 01 02 03a 03 04 05"}
 
 submit_wrap() {  # submit_wrap <name> <partition> <time> <dep> <script>
@@ -46,6 +48,7 @@ for stage in $STAGES; do
     03)  prev=$(submit_sbatch "$prev" "$HERE/03_train_stage1_gh.sbatch");;
     04)  prev=$(submit_sbatch "$prev" "$HERE/04_train_refiner_gh.sbatch");;
     05)  prev=$(submit_sbatch "$prev" "$HERE/05_eval_release.sbatch");;
+    06)  prev=$(submit_sbatch "$prev" "$HERE/06_phase0_diag.sbatch");;
     *)   echo "unknown stage '$stage'" >&2; exit 1;;
   esac
   echo "stage $stage -> job $prev"

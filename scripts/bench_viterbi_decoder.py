@@ -254,6 +254,19 @@ SWEEP_CONFIGS = [
     ("rbs5", dict(w_rbs=5.0)),
     ("rbs10", dict(w_rbs=10.0)),
     ("rbs20", dict(w_rbs=20.0)),
+    # Universal calibration grid (plan sec 4.2.2): gene-split penalty
+    # vs site weight vs correlated-base state scaling. Accept only if
+    # neutral-or-better across ALL regimes.
+    ("pg90", dict(pen_gene=-90.0)),
+    ("pg140", dict(pen_gene=-140.0)),
+    ("wsite6", dict(w_site=6.0)),
+    ("wsite10", dict(w_site=10.0)),
+    ("ss05", dict(state_scale=0.5)),
+    ("pg90_ws10", dict(pen_gene=-90.0, w_site=10.0)),
+    ("pg90_ss05", dict(pen_gene=-90.0, state_scale=0.5)),
+    ("ws10_ss05", dict(w_site=10.0, state_scale=0.5)),
+    ("pg90_ws10_ss05", dict(pen_gene=-90.0, w_site=10.0,
+                           state_scale=0.5)),
 ]
 
 

@@ -279,13 +279,19 @@ GCODE_STOPS: dict[int, set] = {
 # Start codons per code (gc.prt). Code 1 here uses the prokaryotic-style
 # ATG/GTG/TTG set historically named STARTS (euk nuclear callers pass
 # ("ATG",) explicitly, as before).
+# B12: bacterial/archaeal codes (4, 11) are restricted to the canonical
+# prokaryotic start set {ATG, GTG, TTG} used by Prodigal/GeneMarkS-2 --
+# the NCBI translation tables list ATA/ATT/ATC/CTG/TTA as "alternative
+# initiation codons" but treating them as starts inflates the candidate
+# space and promotes wrong in-frame starts. Mitochondrial codes (2, 5)
+# retain the expanded sets, which are real biology there.
 GCODE_STARTS: dict[int, set] = {
     1: {"ATG", "GTG", "TTG"},
     2: {"ATG", "ATA", "ATT", "ATC", "GTG"},
-    4: {"TTA", "TTG", "CTG", "ATT", "ATC", "ATA", "ATG", "GTG"},
+    4: {"ATG", "GTG", "TTG"},
     5: {"TTG", "ATT", "ATC", "ATA", "ATG", "GTG"},
     6: {"ATG"},
-    11: {"ATG", "GTG", "TTG", "CTG", "ATT", "ATC", "ATA"},
+    11: {"ATG", "GTG", "TTG"},
     12: {"ATG", "CTG"},
     16: {"ATG"},
     22: {"ATG"},

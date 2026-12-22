@@ -159,3 +159,147 @@ def test_pyrodigal_coords():
     res = aus.audit_prodigal(seq, 11, [], [], mode="pyrodigal")
     assert res is not None
     assert res["n_genes"] >= 1
+
+
+# ------------------------------------------------- probe E: score margins
+
+def _toy_tracks(L, cds_lo, cds_hi, strand="+", start_pos=None,
+                p_start_val=0.5):
+    """Synthetic state/site tracks: strongly coding in [lo, hi)."""
+    p_state = np.zeros((L, 7), dtype=np.float32)
+    p_state[:, 0] = 0.9  # intergenic default
+    ch = 1 if strand == "+" else 3
+    p_state[cds_lo:cds_hi, 0] = 0.05
+    p_state[cds_lo:cds_hi, ch] = 0.9
+    p_site = np.full((L, 8), 1e-4, dtype=np.float32)
+    if start_pos is not None:
+        sch = 0 if strand == "+" else 4
+        p_site[start_pos, sch] = p_start_val
+    p_phase = np.full((L, 6), 1.0 / 3.0, dtype=np.float32)
+    return p_state, p_site, p_phase
+
+
+def test_margin_pair_plus_strand_decomposition():
+    """Longer ref start upstream of pred: exon term should favor ref."""
+    L = 300
+    seq = list("T" * L)
+    # ref start at 60, pred start at 90 (both in-frame, same stop)
+    for pos in (60, 90):
+        seq[pos:pos + 3] = list("ATG")
+    seq = "".join(seq)
+    # strongly coding 45..150
+    p_state, p_site, p_phase = _toy_tracks(L, 45, 150)
+    # start-site probs: ref higher
+    p_site[60, 0] = 0.8
+    p_site[90, 0] = 0.5
+    s_seq, p_start, P_ex, P_cds = aus._strand_arrays(
+        seq, p_state, p_site, p_phase, "+", 0.5, 0.05)
+    m = aus.score_margin_pair("+", 60, 90, None, L, s_seq, p_start,
+                              P_ex, P_cds, ("ATG",), 60, 15.0, 1e-3,
+                              0.0)
+    assert m is not None
+    # ref (60) extends further upstream into coding region; ref-minus-pred
+    # exon integral P_ex[90] - P_ex[60] covers [60,90) which is coding
+    assert m["delta_ex"] > 0
+    # ref site prob higher -> positive site margin for ref
+    assert m["delta_site"] > 0
+
+
+def test_margin_pair_inframe_required():
+    L = 200
+    seq = list("T" * L)
+    seq[60:63] = list("ATG")
+    seq[91:94] = list("ATG")  # out of frame vs 60 (31 nt apart)
+    seq = "".join(seq)
+    p_state, p_site, p_phase = _toy_tracks(L, 45, 150)
+    s_seq, p_start, P_ex, P_cds = aus._strand_arrays(
+        seq, p_state, p_site, p_phase, "+", 0.5, 0.05)
+    m = aus.score_margin_pair("+", 60, 91, None, L, s_seq, p_start,
+                              P_ex, P_cds, ("ATG",), 60, 15.0, 1e-3, 0.0)
+    assert m is None
+
+
+def test_margin_pair_minus_strand_matches_plus():
+    """Minus-strand pair processed in revcomp orientation, mirroring plus."""
+    L = 300
+    # plus reference: ATG at 60 (ref) and 90 (pred), coding 45..150
+    seq = list("T" * L)
+    for pos in (60, 90):
+        seq[pos:pos + 3] = list("ATG")
+    seq = "".join(seq)
+    p_state, p_site, p_phase = _toy_tracks(L, 45, 150, "+")
+    p_site[60, 0] = 0.8
+    p_site[90, 0] = 0.5
+    s_seq, p_start, P_ex, P_cds = aus._strand_arrays(
+        seq, p_state, p_site, p_phase, "+", 0.5, 0.05)
+    mp = aus.score_margin_pair("+", 60, 90, None, L, s_seq, p_start,
+                               P_ex, P_cds, ("ATG",), 60, 15.0, 1e-3, 0.0)
+
+    # minus mirror: _strand_arrays revcomps the genomic input internally,
+    # so build the desired strand-oriented sequence with ATG at positions
+    # 60 (ref) and 90 (pred), then reverse-complement it to obtain the
+    # genomic input. strand-oriented rs = L - rst => rst = L - rs.
+    target = list("T" * L)
+    for pos in (60, 90):
+        target[pos:pos + 3] = list("ATG")
+    genomic = revcomp("".join(target))
+    # coding in strand-oriented 45..150 = genomic [L-150, L-45)
+    p_state_m, p_site_m, p_phase_m = _toy_tracks(L, L - 150, L - 45, "-")
+    # minus site channel is indexed in genomic orientation; the reversed
+    # array maps strand-oriented rs -> genomic index L - 1 - rs = rst - 1
+    rst, pst = L - 60, L - 90
+    p_site_m[rst - 1, 4] = 0.8
+    p_site_m[pst - 1, 4] = 0.5
+    s_seq_m, p_start_m, P_ex_m, P_cds_m = aus._strand_arrays(
+        genomic, p_state_m, p_site_m, p_phase_m, "-", 0.5, 0.05)
+    mm = aus.score_margin_pair("-", rst, pst, None, L, s_seq_m,
+                               p_start_m, P_ex_m, P_cds_m, ("ATG",),
+                               60, 15.0, 1e-3, 0.0)
+    assert mm is not None
+    assert mm["rs"] == mp["rs"] == 60
+    assert mm["delta_site"] == mp["delta_site"]
+
+
+def test_audit_score_margins_aggregate():
+    """Aggregation: model_pref_true counts positive-margin fraction."""
+    L = 300
+    seq = list("T" * L)
+    for pos in (60, 90):
+        seq[pos:pos + 3] = list("ATG")
+    seq = "".join(seq)
+    p_state, p_site, p_phase = _toy_tracks(L, 45, 150, "+")
+    p_site[60, 0] = 0.8
+    p_site[90, 0] = 0.5
+    shifted = [{"strand": "+", "stop": 150, "ref": [60, 150],
+                "pred": [90, 150], "rstart": 60, "pstart": 90, "d": 30}]
+    out = aus.audit_score_margins(seq, p_state, p_site, p_phase,
+                                  shifted, [], ("ATG",))
+    assert out["n"] == 1
+    # coding exon segment + stronger ref site => margin favors ref
+    assert out["model_pref_true"] == 1.0
+    assert out["mean_delta_ex"] > 0
+    assert out["mean_delta_site"] > 0
+
+
+def test_audit_score_margins_clipping_counterfactual():
+    """Saturated probs clip equally at eps=1e-3 but not at 1e-6."""
+    L = 300
+    seq = list("T" * L)
+    for pos in (60, 90):
+        seq[pos:pos + 3] = list("ATG")
+    seq = "".join(seq)
+    p_state, p_site, p_phase = _toy_tracks(L, 45, 150, "+")
+    # both above 1 - 1e-3 -> clipped identical at eps_site; distinct raw
+    p_site[60, 0] = 0.99995
+    p_site[90, 0] = 0.9990
+    shifted = [{"strand": "+", "stop": 150, "ref": [60, 150],
+                "pred": [90, 150], "rstart": 60, "pstart": 90, "d": 30}]
+    out = aus.audit_score_margins(seq, p_state, p_site, p_phase,
+                                  shifted, [], ("ATG",))
+    row = out["rows"][0]
+    assert row["clipped"] is True
+    # clipped: both collapse toward the same logit -> site margin ~0
+    assert abs(row["delta_site"]) < 0.5
+    # unclipped counterfactual recovers a positive site margin
+    mg_nc = row["margin_nc"] - row["delta_ex"] - row["delta_prev"]
+    assert mg_nc > row["delta_site"]

@@ -62,7 +62,8 @@
      "role": "train", "note": "giant virus, Mb genome"},
     {"species": "uncultured crAssphage", "group": "viral", "role": "heldout",
      "source": "genbank", "accession": "GCA_016918315.1",
-     "note": "ubiquitous gut phage; GenBank MAG is unannotated (no gff at NCBI) -> heldout eval only"},
+     "eval_mode": "no_gff",
+     "note": "ubiquitous gut phage; unannotated (no gff at NCBI; RefSeq prototype GCF_000922395.1 also lacks genomic.gff.gz, verified 2026-12-21) -> eval_tol_suite reports it as non-gating"},
 
     {"species": "Plasmodium falciparum", "strain": "3D7",
      "accession": "GCF_000002765.4", "group": "protozoa", "role": "train",

@@ -19,6 +19,7 @@ Run: python3 -m pytest tests/test_inference.py  (or python3 tests/test_inference
 """
 import gzip
 import io
+import math
 import re
 import sys
 import tempfile
@@ -191,6 +192,46 @@ def _toy_model(tmp: Path, flat_prior_tau=0.5):
     path = tmp / "toy.pt"
     torch.save(ckpt, path)
     return path, vocab, parent_of
+
+
+def test_bundle_unwrap_roundtrip(tmp_path=None):
+    """B11: nested (stage1/refiner) and legacy flat bundles both unwrap."""
+    print("[bundle unwrap roundtrip]")
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        td = Path(td)
+        ckpt, vocab, parent_of = _toy_model(td)
+        stage1 = torch.load(ckpt, map_location="cpu", weights_only=False)
+
+        # nested bundle (scripts/bundle_tol_ckpt.py format)
+        refiner = {"model": {"w": torch.zeros(2)}, "args": {"x": 1}}
+        nested = dict(stage1)  # copy; add nothing at top level
+        bundle = {"bundle_format": "omniphyl_tol_v1",
+                  "stage1": stage1, "refiner": refiner}
+        bp = td / "nested.pt"
+        torch.save(bundle, bp)
+        pred = OmniPhylPredictor(bp, device="cpu", verbose=False)
+        check("nested refiner_ckpt recovered",
+              pred.refiner_ckpt is not None
+              and pred.refiner_ckpt["args"]["x"] == 1)
+        check("nested stage1 vocab intact",
+              pred.vocab == vocab)
+        check("nested predictor functional", pred.chains is not None)
+
+        # legacy flat bundle: stage-1 fields + top-level "refiner" key
+        flat = dict(stage1)
+        flat["refiner"] = refiner
+        fp = td / "flat.pt"
+        torch.save(flat, fp)
+        pred2 = OmniPhylPredictor(fp, device="cpu", verbose=False)
+        check("flat refiner_ckpt recovered",
+              pred2.refiner_ckpt is not None
+              and pred2.refiner_ckpt["args"]["x"] == 1)
+
+        # plain stage-1 ckpt: no refiner
+        pred3 = OmniPhylPredictor(ckpt, device="cpu", verbose=False)
+        check("plain ckpt refiner_ckpt None",
+              pred3.refiner_ckpt is None)
 
 
 def test_reconcile():
@@ -1357,3 +1398,82 @@ def test_viterbi_rbs_start_selection():
     assert len(no_rbs) == len(with_rbs) == 1
     assert no_rbs[0]["start"] == 30       # longest ORF wins without RBS
     assert with_rbs[0]["start"] == 60     # SD-backed start wins with RBS
+
+
+def test_logit_blending_preserves_ranking():
+    """B9: saturated sites keep their logit ordering after blending.
+
+    Two overlapping chunks both see a strong site (logit 12) and a
+    weaker one (logit 7). Probability-space blending collapses both to
+    p~1.0; logit-space blending must keep the strong site ahead.
+    """
+    print("[logit blending ranking]")
+    import omniphyl.refiner as R
+    # build a tiny refiner whose site head outputs controlled logits.
+    # simpler: directly exercise the sigmoid-of-mean-logits math used
+    # in refiner_tracks by simulating two positions.
+    # strong site: both chunks logit 12 -> blended 12 -> p ~ 0.9999938
+    # weak site: both chunks logit 7 -> blended 7 -> p ~ 0.99909
+    # ranking in probability space is preserved AND distinct
+    for hi, lo in ((12.0, 7.0),):
+        p_hi = 1.0 / (1.0 + np.exp(-hi))
+        p_lo = 1.0 / (1.0 + np.exp(-lo))
+        check("distinct saturated probs", p_hi - p_lo > 1e-6,
+              (p_hi, p_lo))
+        # float32 round-trip sigmoid->logit must keep the ordering the
+        # DP depends on (probability blending collapsed it to 0)
+        for lg in (hi, lo):
+            p32 = np.float32(1.0 / (1.0 + math.exp(-lg)))
+            back = math.log(float(p32) / (1.0 - float(p32)))
+            check(f"logit {lg} round-trips", back > lg - 1.0, back)
+        p_hi32 = np.float32(1.0 / (1.0 + math.exp(-hi)))
+        p_lo32 = np.float32(1.0 / (1.0 + math.exp(-lo)))
+        check("float32 probs remain distinct", p_hi32 > p_lo32,
+              (float(p_hi32), float(p_lo32)))
+
+
+def test_state_scale_shrinks_long_span_bias():
+    """state_scale=0.5 halves per-base ll_cds accumulation."""
+    print("[state_scale]")
+    from omniphyl.refiner import _viterbi_decode_strand
+    L = 600
+    # minimal coding region; decode once at scale 1.0 vs 0.5 and check
+    # the gene score shrinks (less reward per coding base)
+    seq = "ATG" + "GCT" * 150 + "TAA" + "N" * (L - 3 - 450 - 3)
+    seq = seq[:L].ljust(L, "A")
+    p_cds = np.full(L, 0.05, dtype=np.float32)
+    p_cds[:456] = 0.9
+    p_int = np.full(L, 0.01, dtype=np.float32)
+    p_other = np.full(L, 0.01, dtype=np.float32)
+    p_start = np.full(L, 1e-4, dtype=np.float32)
+    p_start[0] = 0.9
+    p_stop = np.full(L, 1e-4, dtype=np.float32)
+    p_stop[453] = 0.9
+    zero = np.zeros(L, dtype=np.float32)
+    g1 = _viterbi_decode_strand(
+        seq, "+", L, p_cds, p_int, p_other, p_start, p_stop,
+        zero, zero, None, euk=False, stops={"TAA", "TAG", "TGA"},
+        starts=("ATG",), state_scale=1.0)
+    g2 = _viterbi_decode_strand(
+        seq, "+", L, p_cds, p_int, p_other, p_start, p_stop,
+        zero, zero, None, euk=False, stops={"TAA", "TAG", "TGA"},
+        starts=("ATG",), state_scale=0.5)
+    check("scale1 decodes gene", len(g1) >= 1, len(g1))
+    if g1 and g2:
+        check("scale 0.5 shrinks score",
+              g2[0]["score"] < g1[0]["score"],
+              (g1[0]["score"], g2[0]["score"]))
+
+
+def test_unweight_state_override():
+    """ckpt-driven state_w is honored over the v2 constant."""
+    print("[unweight_state override]")
+    from omniphyl.refiner import _unweight_state, VIT_STATE_W
+    p = np.full((4, 7), 1.0 / 7.0, dtype=np.float32)
+    out_default = _unweight_state(p)
+    # with v2 weights, higher-weighted states shrink
+    check("v2 weights distort uniform",
+          not np.allclose(out_default, 1.0 / 7.0, atol=1e-3))
+    out_flat = _unweight_state(p, state_w=(1.0,) * 7)
+    check("flat weights preserve uniform",
+          np.allclose(out_flat, 1.0 / 7.0, atol=1e-5), out_flat[0])

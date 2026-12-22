@@ -355,7 +355,7 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
                  domain_threshold: float = 0.5,
                  conf_tau: float = 0.5, anc_tau: float = 0.2,
                  pool_weighting: str = "uniform",
-                 min_intron: int = 35, max_intron: int = 5000,
+                 min_intron: int = 35, max_intron: int | None = None,
                  ablate: str = "", tracks_only: bool = False,
                  refiner_path=None, no_refiner: bool = False,
                  verbose: bool = True) -> dict:
@@ -572,7 +572,7 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
     # with <1000 scorable codons use the lookup / pooled call. `gcode`
     # stays the genome-level pooled code for reports and res.pkl dumps.
     gcode = 1
-    if genetic_code not in ("auto", "1"):
+    if str(genetic_code) != "auto":
         gcode = int(genetic_code)
         for res in results:
             res.gcode = gcode
@@ -610,8 +610,7 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
     if not tracks_only and not no_refiner:
         # a bundled "refiner" key in the Stage-1 ckpt, or an explicit
         # --refiner .pt file
-        src = refiner_path or (pred.ckpt if isinstance(pred.ckpt, dict)
-                               and "refiner" in pred.ckpt else None)
+        src = refiner_path or getattr(pred, "refiner_ckpt", None)
         if src is not None:
             from .refiner import load_refiner
             refiner = load_refiner(src, device=pred.device)
@@ -634,11 +633,18 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
             # under its own code, not the nuclear majority)
             c_stops = _gcode_stops(res.gcode)
             mt = res.replicon == "mitochondrion"
+            plastid = res.replicon == "plastid"
+            # B18: intronless animal mitochondria (codes 2/5) decode
+            # prokaryote-style so same-strand overlapping genes
+            # (ATP8/ATP6, ND4L/ND4) use the operon overlap allowance
+            # instead of the zero-overlap eukaryotic rule.
+            mt_intronless = mt and res.gcode in (2, 5)
             if refiner is not None:
                 from .refiner import decode_with_refiner
                 res.genes = decode_with_refiner(
                     refiner, seq, res, stops=c_stops,
-                    euk=euk and not prok, gcode=res.gcode, w_ev=w_ev,
+                    euk=euk and not prok and not mt_intronless,
+                    gcode=res.gcode, w_ev=w_ev,
                     min_cds_len=min_cds_len,
                     coding_threshold=coding_threshold,
                     min_intron=min_intron, max_intron=max_intron,
@@ -647,7 +653,7 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
                     # GTG/TTG; mitochondria also use expanded start
                     # sets (ATA/ATT/ATC/GTG under codes 2/5)
                     starts=(GCODE_STARTS.get(res.gcode, STARTS)
-                            if prok or mt else ("ATG",)),
+                            if prok or mt or plastid else ("ATG",)),
                     device=pred.device)
             else:
                 res.genes = _decode_genes(
@@ -655,7 +661,8 @@ def run_annotate(model_path, fasta_path, out_prefix: Path,
                     w_ev=w_ev, min_cds_len=min_cds_len,
                     coding_threshold=coding_threshold,
                     boundary_threshold=boundary_threshold,
-                    min_intron=min_intron, max_intron=max_intron,
+                    min_intron=min_intron,
+                    max_intron=max_intron or 5000,
                     intron_hints=hints)
             # per-gene Pfam assignment
             if pred.domain_vocab and dom_by_contig[ci]:
@@ -1075,13 +1082,27 @@ def _decode_genes(seq: str, res: ContigResult, stops: set, euk: bool,
 
 
 def _nonoverlap_select(genes, max_overlap_frac: float = 0.5) -> list:
+    # B13: overlap is measured over CDS exon intervals, not whole-gene
+    # genomic spans, so nested opposite-strand intronic genes in
+    # eukaryotes are preserved (an intronic gene's exons do not overlap
+    # the host gene's exons even though spans overlap completely).
+    def _cds_len(g):
+        return sum(ee - es + 1 for es, ee in _exon_bounds(g))
+
+    def _cds_overlap(g, k):
+        ov = 0
+        for gs, ge in _exon_bounds(g):
+            for ks, ke in _exon_bounds(k):
+                ov += max(0, min(ge, ke) - max(gs, ks) + 1)
+        return ov
+
     kept = []
     for g in sorted(genes,
                     key=lambda x: -x.get("score", x["end"] - x["start"])):
-        span = g["end"] - g["start"]
+        span = _cds_len(g)
         drop = False
         for k in kept:
-            ov = min(g["end"], k["end"]) - max(g["start"], k["start"])
+            ov = _cds_overlap(g, k)
             if ov <= max_overlap_frac * span:
                 continue
             if k["strand"] == g["strand"]:

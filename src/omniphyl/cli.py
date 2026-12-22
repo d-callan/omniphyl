@@ -92,7 +92,10 @@ def _annotate_parser(sub):
     dec.add_argument("--boundary-threshold", type=float, default=0.25)
     dec.add_argument("--domain-threshold", type=float, default=0.5)
     dec.add_argument("--min-intron", type=int, default=35)
-    dec.add_argument("--max-intron", type=int, default=5000)
+    dec.add_argument("--max-intron", type=int, default=None,
+                     help="intron length cap; default None resolves "
+                     "the clade-conditioned cap in the refiner "
+                     "decoder (legacy non-refiner decoder uses 5000)")
     dec.add_argument("--ablate", default="",
                      help="comma-separated evidence streams to disable "
                           "post-aggregation (contribution audit): "

@@ -339,7 +339,7 @@ class OmniPhylRefiner(nn.Module):
                  n_sites: int = N_SITES, n_phase: int = 0,
                  dilations=(1, 2, 4, 8, 16, 32), rnn_pool: int = 4,
                  tfm_pool: int = 64, tfm_layers: int = 0,
-                 nhead: int = 4):
+                 nhead: int = 4, tfm_pos_enc: bool = False):
         super().__init__()
         self.dilations = tuple(dilations)
         self.rnn_pool = int(rnn_pool)
@@ -356,6 +356,7 @@ class OmniPhylRefiner(nn.Module):
         self.rnn = nn.GRU(hidden, hidden, batch_first=True,
                           bidirectional=True)
         self.rnn_proj = nn.Linear(2 * hidden, hidden)
+        self.tfm_pos_enc = bool(tfm_pos_enc)
         self.tfm = None
         if self.tfm_layers:
             layer = nn.TransformerEncoderLayer(
@@ -377,16 +378,46 @@ class OmniPhylRefiner(nn.Module):
         # two-scale context pyramid: mid-scale BiGRU captures
         # exon/intron-length context; the coarse transformer scale
         # spans gene-length context a 32k chunk's conv stack cannot
-        z = F.avg_pool1d(h, self.rnn_pool, self.rnn_pool)
+        # B15: right-pad (replicate) to a multiple of each pool size so
+        # non-divisible tails are not silently dropped and short contigs
+        # (L < pool) do not crash; interpolate back to the padded length
+        # and slice. Bit-identical when L % pool == 0 (full 32k chunks).
+        L_pad = math.ceil(L / self.rnn_pool) * self.rnn_pool
+        hp = F.pad(h, (0, L_pad - L), mode="replicate") \
+            if L_pad != L else h
+        z = F.avg_pool1d(hp, self.rnn_pool, self.rnn_pool)
         z, _ = self.rnn(z.transpose(1, 2))
         z = self.rnn_proj(z).transpose(1, 2)
-        h = h + F.interpolate(z, size=L, mode="linear",
-                              align_corners=False)
+        zup = F.interpolate(z, size=L_pad, mode="linear",
+                            align_corners=False)
+        h = h + zup[:, :, :L]
         if self.tfm is not None:
-            t = F.avg_pool1d(h, self.tfm_pool, self.tfm_pool)
-            t = self.tfm(t.transpose(1, 2)).transpose(1, 2)
-            h = h + F.interpolate(t, size=L, mode="linear",
-                                  align_corners=False)
+            L_pad = math.ceil(L / self.tfm_pool) * self.tfm_pool
+            hp = F.pad(h, (0, L_pad - L), mode="replicate") \
+                if L_pad != L else h
+            t = F.avg_pool1d(hp, self.tfm_pool, self.tfm_pool)
+            t = t.transpose(1, 2)                       # [B, T, C]
+            if self.tfm_pos_enc:
+                # sinusoidal PE (v3): attention is permutation-invariant,
+                # so without positional information the transformer
+                # cannot tell exon order along a multi-gene chunk.
+                # Buffer-free so variable T needs no max-len table.
+                T, C = t.shape[1], t.shape[2]
+                pos = torch.arange(T, device=t.device,
+                                   dtype=t.dtype)[:, None]
+                div = torch.exp(
+                    torch.arange(0, C, 2, device=t.device,
+                                 dtype=t.dtype)
+                    * (-math.log(10000.0) / C))
+                pe = torch.zeros(T, C, device=t.device, dtype=t.dtype)
+                pe[:, 0::2] = torch.sin(pos * div)
+                pe[:, 1::2] = torch.cos(
+                    pos * div[:pe[:, 1::2].shape[1]])
+                t = t + pe[None]
+            t = self.tfm(t).transpose(1, 2)
+            tup = F.interpolate(t, size=L_pad, mode="linear",
+                                align_corners=False)
+            h = h + tup[:, :, :L]
         pl = (self.head_phase(h) if self.head_phase is not None
               else None)
         return self.head_state(h), self.head_site(h), pl
@@ -406,10 +437,19 @@ def refiner_config(refiner: OmniPhylRefiner) -> dict:
             "tfm_pool": refiner.tfm_pool,
             "tfm_layers": refiner.tfm_layers,
             "nhead": refiner.nhead,
+            "tfm_pos_enc": bool(getattr(refiner, "tfm_pos_enc", False)),
             "chunk": getattr(refiner, "chunk", CHUNK),
             "chunk_stride": getattr(refiner, "chunk_stride",
                                     CHUNK_STRIDE),
-            "cond_mode": getattr(refiner, "cond_mode", "full")}
+            "cond_mode": getattr(refiner, "cond_mode", "full"),
+            # v3 decoder calibration constants: written by
+            # train_refiner from the training-time loss weights;
+            # absent for v1/v2 checkpoints, whose decode falls back
+            # to the VIT_* module constants
+            **({"site_pos_weight": refiner.train_site_pos_weight}
+               if hasattr(refiner, "train_site_pos_weight") else {}),
+            **({"state_w": list(refiner.train_state_w)}
+               if hasattr(refiner, "train_state_w") else {})}
 
 
 def save_refiner(refiner: OmniPhylRefiner, path, extra: dict = None):
@@ -436,9 +476,13 @@ def load_refiner(source, device: str = "cpu") -> OmniPhylRefiner:
                              ("c_in", "cond_dim", "hidden", "n_states",
                               "n_sites", "n_phase", "dilations",
                               "rnn_pool", "tfm_pool", "tfm_layers",
-                              "nhead") if k in cfg})
+                              "nhead", "tfm_pos_enc") if k in cfg})
     ref.load_state_dict(ck["model"])
     ref.cond_mode = cfg.get("cond_mode", "full")
+    # decoder calibration constants travel with the checkpoint (v3+);
+    # absent in v1/v2 -> decode falls back to the VIT_* module constants
+    ref.state_w = cfg.get("state_w")
+    ref.site_pos_weight = cfg.get("site_pos_weight")
     ref.chunk = int(cfg.get("chunk", V1_CHUNK if v1 else CHUNK))
     ref.chunk_stride = int(cfg.get(
         "chunk_stride", V1_CHUNK_STRIDE if v1 else CHUNK_STRIDE))
@@ -449,11 +493,24 @@ def load_refiner(source, device: str = "cpu") -> OmniPhylRefiner:
 def refiner_tracks(refiner: OmniPhylRefiner, seq: str,
                    res: ContigResult, w_ev: float = 0.25,
                    gcode: int = 1, device: str = "cpu",
-                   batch_size: int = 8):
+                   batch_size: int = 8, zero_s1: bool = False,
+                   return_logits: bool = False):
     """Slide the refiner over a contig in checkpoint-configured
     chunks (v2: 32768 bp / stride 24576; v1 ckpts replay at
     8192/6144), blending overlaps with a raised-cosine taper.
-    Returns (p_state [L,7], p_site [L,8], p_phase [L,6] or None)."""
+    Returns (p_state [L,7], p_site [L,8], p_phase [L,6] or None).
+
+    ``zero_s1`` (diagnostic probe): zero input channels 5..19 -- all
+    Stage-1-derived tracks (p_coding, cscore, p_boundary, p_frame,
+    b_tracks) -- while keeping the evidence channels 20/21 (dtilde,
+    e_lex), to measure how much the refiner relies on Stage-1 signal.
+    Sites are blended in logit space and converted once at the end
+    (B9): averaging post-sigmoid probabilities destroys the ranking
+    between saturated sites (true-site logit ~12 vs decoy ~7 both
+    saturate to p~1.0), while logit averaging preserves it.
+    ``return_logits`` additionally returns the cosine-blended raw
+    boundary-site logits [L,8]. When set the return value is a
+    4-tuple (p_state, p_site, p_phase, site_logits)."""
     L = len(seq)
     cond_np = apply_cond_mode(build_contig_cond(res, seq, gcode),
                               getattr(refiner, "cond_mode", "full"))
@@ -470,6 +527,12 @@ def refiner_tracks(refiner: OmniPhylRefiner, seq: str,
     p_phase = np.zeros((L, N_PHASE), np.float64) if has_phase else None
     wsum = np.zeros(L, np.float64)
     tr = _stage1_tracks(res, w_ev)
+    if zero_s1:
+        # track columns 0..14 feed input channels 5..19 (Stage-1
+        # tracks); columns 15/16 (dtilde, e_lex -> channels 20/21)
+        # are evidence coverage, not Stage-1 neural outputs.
+        tr = tr.copy()
+        tr[:, :15] = 0.0
     for i in range(0, len(starts), batch_size):
         batch = starts[i:i + batch_size]
         xs = np.stack([build_refiner_inputs(
@@ -478,10 +541,10 @@ def refiner_tracks(refiner: OmniPhylRefiner, seq: str,
         sl, tl, pl = refiner(torch.from_numpy(xs).to(device),
                              cond.repeat(len(batch), 1))
         ps = torch.softmax(sl.float(), 1).cpu().numpy()
-        pt = torch.sigmoid(tl.float()).cpu().numpy()
+        lt = tl.float().cpu().numpy()
         pp = (torch.softmax(pl.float(), 1).cpu().numpy()
               if pl is not None else None)
-        for k, (a, p_s, p_t) in enumerate(zip(batch, ps, pt)):
+        for k, (a, p_s, p_t) in enumerate(zip(batch, ps, lt)):
             n = p_s.shape[-1]
             w = np.clip(np.sin(np.pi * np.arange(n)
                                / max(n - 1, 1)), 1e-3, 1.0) ** 2
@@ -492,8 +555,18 @@ def refiner_tracks(refiner: OmniPhylRefiner, seq: str,
             wsum[a:a + n] += w
     if p_phase is not None:
         p_phase = (p_phase / wsum[:, None]).astype(np.float32)
-    return (p_state / wsum[:, None]).astype(np.float32), \
-           (p_site / wsum[:, None]).astype(np.float32), p_phase
+    logit_site = (p_site / wsum[:, None]).astype(np.float64)
+    # numerically stable sigmoid of the blended logits
+    pos = logit_site >= 0
+    p_site_out = np.empty_like(logit_site)
+    p_site_out[pos] = 1.0 / (1.0 + np.exp(-logit_site[pos]))
+    ex = np.exp(logit_site[~pos])
+    p_site_out[~pos] = ex / (1.0 + ex)
+    out = ((p_state / wsum[:, None]).astype(np.float32),
+           p_site_out.astype(np.float32), p_phase)
+    if return_logits:
+        return out + (logit_site.astype(np.float32),)
+    return out
 
 
 # ----------------------------------------------------------- decoder ---
@@ -529,13 +602,16 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             p_phase = p_phase2
     if max_intron is None:
         max_intron = clade_max_intron(res)
-    p_st = _unweight_state(p_state)
+    state_w = getattr(refiner, "state_w", None)
+    spw = getattr(refiner, "site_pos_weight", None)
+    p_st = _unweight_state(p_state, state_w)
     genes = []
     for strand in ("+", "-"):
         if strand == "+":
             s_seq = seq_u
             p_cds = p_st[:, ST_CDS_P] + p_st[:, ST_DUAL]
             p_int = p_st[:, ST_INT_P]
+            p_int_o = p_st[:, ST_INT_M]
             p_other = p_st[:, ST_CDS_M]
             p_start, p_stop = p_site[:, S_START_P], p_site[:, S_STOP_P]
             p_don, p_acc = p_site[:, S_DON_P], p_site[:, S_ACC_P]
@@ -545,6 +621,7 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             s_seq = revcomp(seq_u)
             p_cds = p_st[::-1, ST_CDS_M] + p_st[::-1, ST_DUAL]
             p_int = p_st[::-1, ST_INT_M]
+            p_int_o = p_st[::-1, ST_INT_P]
             p_other = p_st[::-1, ST_CDS_P]
             p_start = p_site[::-1, S_START_M]
             p_stop = p_site[::-1, S_STOP_M]
@@ -559,7 +636,8 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             euk=euk, stops=stops, starts=starts,
             min_cds_len=min_cds_len,
             min_intron=min_intron, max_intron=max_intron,
-            site_thr=site_threshold, hints=hints)
+            site_thr=site_threshold, hints=hints, p_int_other=p_int_o,
+            **({"site_pos_weight": spw} if spw else {}))
     seen, uniq = set(), []
     for g in sorted(genes, key=lambda x: -x.get("score", 0.0)):
         key = (g["start"], g["end"], g["strand"])
@@ -570,9 +648,14 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
     return sorted(uniq, key=lambda g: (g["start"], g["end"]))
 
 
-def _unweight_state(p_state: np.ndarray) -> np.ndarray:
-    """Undo train_refiner STATE_W class-weight bias via Bayes' rule."""
-    sw = np.asarray(VIT_STATE_W, dtype=np.float32)
+def _unweight_state(p_state: np.ndarray,
+                    state_w=None) -> np.ndarray:
+    """Undo train_refiner STATE_W class-weight bias via Bayes' rule.
+
+    ``state_w`` overrides the v2 module constant -- decode_with_refiner
+    passes the checkpoint's training-time weights when present."""
+    sw = np.asarray(state_w if state_w is not None else VIT_STATE_W,
+                    dtype=np.float32)
     out = p_state / sw[None, :]
     return out / (out.sum(axis=1, keepdims=True) + 1e-9)
 
@@ -682,7 +765,9 @@ def _viterbi_decode_strand(
         max_intron_cds_bp: int = VIT_MAX_INTRON_CDS_BP,
         int_span_cap: float = 0.0,
         w_rbs: float = 0.0,
-        hints=()) -> list[dict]:
+        state_scale: float = 1.0,
+        hints=(),
+        p_int_other: np.ndarray | None = None) -> list[dict]:
     """Exact additive log-likelihood Viterbi DP over candidate sites.
 
     Replaces the heuristic locus/ORF/intron-chain search with a single
@@ -712,6 +797,23 @@ def _viterbi_decode_strand(
         pbg = np.clip(1.0 - p_cds, eps_state, 1.0)
     ll_bg = np.log(pbg)
     ll_cds = np.log(pc) - ll_bg
+    if state_scale != 1.0:
+        # adjacent-base state probs are strongly correlated, so the
+        # exact Markov-parse sum overweights long spans; scaling the
+        # per-base log-likelihoods down is the standard shrinkage
+        # correction (plan sec 4.2.2)
+        ll_cds = ll_cds * state_scale
+    # B16: intron log-likelihood uses a background that excludes
+    # opposite-strand CDS/intron mass, so introns overlapping a nested
+    # antisense gene (or its introns) score ~0 (neutral) instead of
+    # strongly negative -- the dominant cause of false host-gene
+    # splits. Since state columns sum to 1:
+    #   intergenic + rna + cds_same = 1 - int_same - cds_opp - int_opp
+    if euk:
+        io = p_int_other if p_int_other is not None else 0.0
+        pbg_int = np.clip(1.0 - p_int - p_other - io, eps_state, 1.0)
+    else:
+        pbg_int = None
 
     P_cds = np.empty(L + 1, dtype=np.float64)
     P_cds[0] = 0.0
@@ -732,7 +834,9 @@ def _viterbi_decode_strand(
         P_ex = [P_cds, P_cds, P_cds]
 
     if euk:
-        ll_int = np.log(pi) - ll_bg
+        ll_int = np.log(pi) - np.log(pbg_int)
+        if state_scale != 1.0:
+            ll_int = ll_int * state_scale
         P_int = np.empty(L + 1, dtype=np.float64)
         P_int[0] = 0.0
         np.cumsum(ll_int, out=P_int[1:])

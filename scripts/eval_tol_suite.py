@@ -92,8 +92,14 @@ def load_panel_rows(plan_path: Path) -> list[dict]:
         return list(csv.DictReader(f, delimiter="\t"))
 
 
-def regime_of(row: dict) -> str:
-    if set((row.get("include_seqids") or "").split(";")) \
+def regime_of(row: dict, contig: str | None = None) -> str:
+    # B10: per-contig regime when a contig is specified -- a multi-contig
+    # row like human chr21+chr22+chrM must not classify the nuclear
+    # contigs as organelle just because chrM is bundled in the row.
+    if contig is not None:
+        if contig in ORGANELLE_SEQIDS:
+            return "organelle"
+    elif set((row.get("include_seqids") or "").split(";")) \
             & ORGANELLE_SEQIDS:
         return "organelle"
     return SPECIES_REGIME.get(row["species"],
@@ -163,6 +169,11 @@ def main() -> int:
     for row in heldout:
         acc = row["assembly_accession"]
         name = f"{row['species']}|{acc}"
+        if row.get("eval_mode") == "no_gff":
+            gate(f"genes:{name}", "skipped",
+                 reason="eval_mode=no_gff (unannotated assembly; "
+                        "non-gating by panel design)")
+            continue
         raw = args.cache_dir / "raw_genomes" / acc[:7]
         gff = raw / f"{acc}.gff.gz"
         res_pkl = None
@@ -187,34 +198,42 @@ def main() -> int:
             continue
         contigs = [c for c in
                    (row.get("include_seqids") or "").split(";") if c]
-        panel_specs = ([f"{name},{res_pkl},{gff},{c}"
-                        for c in contigs]
-                       if contigs else [f"{name},{res_pkl},{gff}"])
-        out_json = args.outdir / f"genes_{acc}.json"
-        rc = 0
-        # resume: a finished gate leaves its out_json behind; the big-euk
-        # gates are the walltime risk so don't redo the cheap ones
-        if not out_json.exists():
-            cmd = [sys.executable, str(here / "eval_refiner_panel.py"),
-                   "--ckpt", str(refiner_ckpt),
-                   "--device", "cuda",
-                   "--out", str(out_json)]
-            for spec in panel_specs:
-                cmd += ["--panel", spec]
-            rc, _ = run(cmd, logs / f"genes_{acc}.log")
-        if rc != 0 or not out_json.exists():
-            gate(f"genes:{name}", "fail", rc=rc)
-            continue
-        rep = json.loads(out_json.read_text())
-        regime = regime_of(row)
-        nuc_t, exon_t = REGIME_TARGET[regime]
-        nuc = deep_find(rep, {"nucleotide_f1", "nuc_f1", "nt_f1"})
-        exon = deep_find(rep, {"exon_f1", "cds_exon_f1"})
-        ok = (nuc is not None and nuc >= nuc_t
-              and (exon is None or exon >= exon_t))
-        gate(f"genes:{name}", "pass" if ok else "fail",
-             regime=regime, nuc_f1=nuc, nuc_target=nuc_t,
-             exon_f1=exon, exon_target=exon_t)
+        # B10: evaluate each contig as its own gate with its own regime,
+        # so human chr21/chr22 gate as vertebrate while chrM gates as
+        # organelle. Single-contig rows keep the legacy genes_<acc>.json
+        # output name.
+        units = contigs if contigs else [None]
+        for unit in units:
+            spec = (f"{name},{res_pkl},{gff},{unit}" if unit
+                    else f"{name},{res_pkl},{gff}")
+            tag = f"{acc}_{unit}" if unit else acc
+            gname = f"genes:{name}|{unit}" if unit else f"genes:{name}"
+            out_json = args.outdir / f"genes_{tag}.json"
+            rc = 0
+            # resume: a finished gate leaves its out_json behind; the
+            # big-euk gates are the walltime risk so don't redo the
+            # cheap ones
+            if not out_json.exists():
+                cmd = [sys.executable,
+                       str(here / "eval_refiner_panel.py"),
+                       "--ckpt", str(refiner_ckpt),
+                       "--device", "cuda",
+                       "--out", str(out_json),
+                       "--panel", spec]
+                rc, _ = run(cmd, logs / f"genes_{tag}.log")
+            if rc != 0 or not out_json.exists():
+                gate(gname, "fail", rc=rc)
+                continue
+            rep = json.loads(out_json.read_text())
+            regime = regime_of(row, unit)
+            nuc_t, exon_t = REGIME_TARGET[regime]
+            nuc = deep_find(rep, {"nucleotide_f1", "nuc_f1", "nt_f1"})
+            exon = deep_find(rep, {"exon_f1", "cds_exon_f1"})
+            ok = (nuc is not None and nuc >= nuc_t
+                  and (exon is None or exon >= exon_t))
+            gate(gname, "pass" if ok else "fail",
+                 regime=regime, nuc_f1=nuc, nuc_target=nuc_t,
+                 exon_f1=exon, exon_target=exon_t)
 
     # ---- clade bench ---------------------------------------------------
     if (args.clade_bench_workdir and args.stage1 and refiner_ckpt):
