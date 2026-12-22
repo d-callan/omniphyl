@@ -165,6 +165,22 @@ def test_competing_starts():
     check("s0 is annotated start", s0 == 0, s0)
     check("both atgs compete", 0 in cands and 30 in cands, cands)
     check("no candidates past stop", max(cands) < 90, cands)
+    # splice-donor termination: multi-exon gene, an ATG inside the
+    # intron (past the first exon's donor) must NOT compete. first
+    # exon ends at 93 (donor); intronic ATG at 120 in-frame with s0.
+    seq2 = list("A" * 400)
+    seq2[0:3] = "ATG"
+    seq2[30:33] = "ATG"
+    # no in-frame stop before the donor: without the cap the scan
+    # would continue into the intron and collect the ATG at 120
+    seq2[120:123] = "ATG"   # in-frame w/ s0=0, inside intron 93..300
+    seq2 = "".join(seq2)
+    rows2 = [("tx1", "+", (0, 93)), ("tx1", "+", (300, 390))]
+    comp2 = tr._competing_starts(seq2, rows2, {"ATG"},
+                                 {"TAA", "TAG", "TGA"})
+    s0b, cands2, _p2 = comp2[0]
+    check("intron atg excluded by donor cap",
+          120 not in cands2 and 30 in cands2, cands2)
 
 
 def test_loss_padded_and_sparse():

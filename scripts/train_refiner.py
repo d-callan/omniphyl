@@ -521,9 +521,10 @@ def _competing_starts(seq, rows, starts, stops, rad: int = 150):
 
     For every annotated start s0, walk in-frame +-rad bp in transcript
     orientation, stopping upstream at the first in-frame stop codon
-    and downstream at the first in-frame stop or contig end. Every
-    valid start codon in that window (incl. s0) is a competitor --
-    exactly the set the decoder's ORF scan would compare.
+    and downstream at the first in-frame stop, the first exon's splice
+    donor, or contig end. Every valid start codon in that window
+    (incl. s0) is a competitor -- exactly the set the decoder's ORF
+    scan would compare.
     """
     L = len(seq)
     out = []
@@ -538,11 +539,21 @@ def _competing_starts(seq, rows, starts, stops, rad: int = 150):
                 return seq[x:x + 3] if 0 <= x <= L - 3 else ""
             return revcomp(seq[x - 2:x + 1]) if 2 <= x < L else ""
 
+        # first-exon splice donor (multi-exon transcripts only): the
+        # transcript-downstream scan stops there -- intronic positions
+        # are meaningless as start competitors (plan sec 5.2.2). For +
+        # the donor is the first exon's end; for - the last exon's
+        # start (transcript downstream = decreasing genomic x on -).
+        donor = None
+        if len(ivs) > 1:
+            donor = ivs[0][1] if plus else ivs[-1][0]
         # scan upstream (transcript orientation)
         lo = s0
         x = s0 - 3
         while x >= max(0, s0 - rad):
             if codon_at(x) in stops:
+                break
+            if donor is not None and not plus and x < donor:
                 break
             lo = x
             x -= 3
@@ -551,6 +562,8 @@ def _competing_starts(seq, rows, starts, stops, rad: int = 150):
         x = s0 + 3
         while x <= min(L - 3, s0 + rad):
             if codon_at(x) in stops:
+                break
+            if donor is not None and plus and x >= donor:
                 break
             hi = x
             x += 3
@@ -1087,10 +1100,12 @@ def main():
                          "reduced (drop GC + rank-conf/depth/OOD leak "
                          "dims), none (no contig conditioning), "
                          "regularize (full + train-time dropout/jitter)")
+    # DEPRECATED no-op: CDS-stratified DistributedWeightedSampler is
+    # unconditional since v3; flag retained so existing slurm
+    # invocations keep parsing.
     ap.add_argument("--balance-genomes", action="store_true",
-                    help="WeightedRandomSampler so every genome "
-                         "contributes equally per epoch regardless of "
-                         "assembly size (default: flat chunk pool)")
+                    help="DEPRECATED no-op: CDS-stratified weighted "
+                         "sampling is unconditional since v3")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--amp", choices=["none", "fp16", "bf16"],
@@ -1313,7 +1328,7 @@ def main():
     # remaining epochs; step per-batch.
     steps_per_ep = max(1, len(trn))
     warmup_steps = steps_per_ep
-    total_steps = steps_per_ep * max(1, args.epochs - start_ep)
+    total_steps = steps_per_ep * max(1, args.epochs)
 
     def _lr_at(step):
         if step < warmup_steps:
@@ -1340,7 +1355,7 @@ def main():
             scaler.scale(loss).backward()
             # B7: warmup+cosine LR + grad clipping against the rare
             # exploding batch (site losses are spiky on sparse chunks)
-            lr_scale = _lr_at((ep - start_ep) * steps_per_ep + nb)
+            lr_scale = _lr_at(ep * steps_per_ep + nb)
             for g in opt.param_groups:
                 g["lr"] = args.lr * lr_scale
             if amp_dtype == torch.float16:
