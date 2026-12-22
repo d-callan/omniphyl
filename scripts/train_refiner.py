@@ -61,7 +61,8 @@ from omniphyl.refiner import (OmniPhylRefiner, build_refiner_inputs,
                               ST_DUAL,
                               S_START_P, S_STOP_P, S_DON_P, S_ACC_P,
                               S_START_M, S_STOP_M, S_DON_M, S_ACC_M)
-from omniphyl.annotate import ContigResult
+from omniphyl.annotate import ContigResult, _gcode_stops
+from omniphyl.encode import GCODE_STARTS
 from omniphyl.io import iter_sequences, revcomp
 from eval_genes import parse_cds, _attrs
 from torch.nn.parallel import DistributedDataParallel
