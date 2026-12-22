@@ -1477,3 +1477,64 @@ def test_unweight_state_override():
     out_flat = _unweight_state(p, state_w=(1.0,) * 7)
     check("flat weights preserve uniform",
           np.allclose(out_flat, 1.0 / 7.0, atol=1e-5), out_flat[0])
+
+
+def test_logit_decode_unclipped():
+    """B9 completion: raw site logits bypass the eps_site clip.
+
+    Two confident starts at logits 7 and 12 both clip to the same
+    probability-space score (logit(0.999) ~ 6.9); the logit path must
+    preserve their ranking -- otherwise the decoder cannot pick the
+    stronger of two competing confident starts."""
+    print("[logit decode unclipped]")
+    from omniphyl.refiner import _viterbi_decode_strand, _site_ll, \
+        VIT_EPS_SITE
+    import math
+    # probability path: both logits clip to the same value
+    p7 = 1.0 / (1.0 + math.exp(-7.0))
+    p12 = 1.0 / (1.0 + math.exp(-12.0))
+    v7 = _site_ll(p7, VIT_EPS_SITE, math.log(12.0))
+    v12 = _site_ll(p12, VIT_EPS_SITE, math.log(12.0))
+    check("prob path clips confident sites together",
+          abs(v7 - v12) < 1e-6, (v7, v12))
+    # logit path through a decode: weak vs strong start on same ORF.
+    # ATG at 30 (logit 7) and ATG at 60 (logit 12), same stop at 453;
+    # no competing starts fire elsewhere. The decoder's chosen start
+    # must be the stronger-logit one when both are legal.
+    seq = list("A" * 600)
+    seq[30:33] = "ATG"
+    seq[60:63] = "ATG"
+    seq[453:456] = "TAA"
+    seq = "".join(seq)
+    L = 600
+    p_cds = np.full(L, 0.9, dtype=np.float32)
+    p_int = np.full(L, 1e-4, dtype=np.float32)
+    p_other = np.full(L, 1e-4, dtype=np.float32)
+    p_start = np.full(L, 1e-4, dtype=np.float32)
+    p_start[30] = p7
+    p_start[60] = p12
+    p_stop = np.full(L, 1e-4, dtype=np.float32)
+    p_stop[453] = 0.9
+    zero = np.zeros(L, dtype=np.float32)
+    l_start = np.full(L, -8.0, dtype=np.float32)
+    l_start[30] = 7.0
+    l_start[60] = 12.0
+    l_stop = np.full(L, -8.0, dtype=np.float32)
+    l_stop[453] = 10.0
+    kw = dict(euk=False, stops={"TAA", "TAG", "TGA"}, starts=("ATG",),
+              site_thr=0.0)
+    gprob = _viterbi_decode_strand(
+        seq, "+", L, p_cds, p_int, p_other, p_start, p_stop,
+        zero, zero, None, **kw)
+    glogit = _viterbi_decode_strand(
+        seq, "+", L, p_cds, p_int, p_other, p_start, p_stop,
+        zero, zero, None, l_start=l_start, l_stop=l_stop, **kw)
+    check("both paths decode a gene", bool(gprob) and bool(glogit),
+          (len(gprob), len(glogit)))
+    if gprob and glogit:
+        check("logit path prefers stronger-logit start",
+              glogit[0]["start"] == 60,
+              (glogit[0]["start"], gprob[0]["start"]))
+        check("logit path scores higher than clipped prob path",
+              glogit[0]["score"] > gprob[0]["score"],
+              (glogit[0]["score"], gprob[0]["score"]))

@@ -595,9 +595,11 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
     """
     seq_u = seq.upper()
     L = len(seq_u)
+    site_logits = None
     if p_state is None or p_site is None:
-        p_state, p_site, p_phase2 = refiner_tracks(
-            refiner, seq_u, res, w_ev, gcode, device)
+        p_state, p_site, p_phase2, site_logits = refiner_tracks(
+            refiner, seq_u, res, w_ev, gcode, device,
+            return_logits=True)
         if p_phase is None:
             p_phase = p_phase2
     if max_intron is None:
@@ -615,6 +617,13 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             p_other = p_st[:, ST_CDS_M]
             p_start, p_stop = p_site[:, S_START_P], p_site[:, S_STOP_P]
             p_don, p_acc = p_site[:, S_DON_P], p_site[:, S_ACC_P]
+            if site_logits is not None:
+                l_start = site_logits[:, S_START_P]
+                l_stop = site_logits[:, S_STOP_P]
+                l_don = site_logits[:, S_DON_P]
+                l_acc = site_logits[:, S_ACC_P]
+            else:
+                l_start = l_stop = l_don = l_acc = None
             hints = [iv[:2] for iv in intron_hints]
             pp = p_phase[:, :3] if p_phase is not None else None
         else:
@@ -627,6 +636,13 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             p_stop = p_site[::-1, S_STOP_M]
             p_don = p_site[::-1, S_DON_M]
             p_acc = p_site[::-1, S_ACC_M]
+            if site_logits is not None:
+                l_start = site_logits[::-1, S_START_M]
+                l_stop = site_logits[::-1, S_STOP_M]
+                l_don = site_logits[::-1, S_DON_M]
+                l_acc = site_logits[::-1, S_ACC_M]
+            else:
+                l_start = l_stop = l_don = l_acc = None
             hints = [(L - a, L - d) for d, a in
                      (iv[:2] for iv in intron_hints)]
             pp = p_phase[::-1, 3:] if p_phase is not None else None
@@ -637,6 +653,7 @@ def decode_with_refiner(refiner, seq: str, res: ContigResult,
             min_cds_len=min_cds_len,
             min_intron=min_intron, max_intron=max_intron,
             site_thr=site_threshold, hints=hints, p_int_other=p_int_o,
+            l_start=l_start, l_stop=l_stop, l_don=l_don, l_acc=l_acc,
             **({"site_pos_weight": spw} if spw else {}))
     seen, uniq = set(), []
     for g in sorted(genes, key=lambda x: -x.get("score", 0.0)):
@@ -767,7 +784,11 @@ def _viterbi_decode_strand(
         w_rbs: float = 0.0,
         state_scale: float = 1.0,
         hints=(),
-        p_int_other: np.ndarray | None = None) -> list[dict]:
+        p_int_other: np.ndarray | None = None,
+        l_start: np.ndarray | None = None,
+        l_stop: np.ndarray | None = None,
+        l_don: np.ndarray | None = None,
+        l_acc: np.ndarray | None = None) -> list[dict]:
     """Exact additive log-likelihood Viterbi DP over candidate sites.
 
     Replaces the heuristic locus/ORF/intron-chain search with a single
@@ -934,6 +955,14 @@ def _viterbi_decode_strand(
     log_pw = math.log(site_pos_weight) if site_pos_weight > 0 else 0.0
     n_dons = len(cand_dons)
 
+    def sll(prob_arr, logit_arr, i):
+        # raw logits bypass the eps_site clip that collapses every
+        # confident site to one value (B9); probabilities fall back
+        # to the legacy clipped path for precomputed-p_site callers
+        if logit_arr is not None:
+            return float(logit_arr[i]) - log_pw
+        return _site_ll(float(prob_arr[i]), eps_site, log_pw)
+
     # Prokaryotic RBS evidence (Shine-Dalgarno). The audit on held-out
     # prokaryotes (scripts/audit_prok_starts.py) showed annotated starts
     # carry strongly enriched SD motifs vs both internal decoys and the
@@ -990,8 +1019,8 @@ def _viterbi_decode_strand(
                             prev_sc = adj
                             prev_gid = gid_p
 
-            s_sc = prev_sc + pen_gene + w_site * _site_ll(
-                float(p_start[s]), eps_site, log_pw)
+            s_sc = prev_sc + pen_gene + w_site * sll(
+                p_start, l_start, s)
             if rbs is not None and rbs_w > 0.0:
                 s_sc += rbs_w * (float(rbs[s]) / 6.0)
             g = s % 3
@@ -999,8 +1028,8 @@ def _viterbi_decode_strand(
             skey = ("START", s, prev_gid)
             if u >= 0 and u + 3 - s >= min_cds_len:
                 ex_sc = float(P_ex[g][u + 3] - P_ex[g][s])
-                tot = s_sc + ex_sc + w_site * _site_ll(
-                    float(p_stop[u]), eps_site, log_pw)
+                tot = s_sc + ex_sc + w_site * sll(
+                    p_stop, l_stop, u)
                 if tot > prev_sc:
                     _record_stop(u, tot, skey, s)
             if euk and n_dons:
@@ -1010,8 +1039,7 @@ def _viterbi_decode_strand(
                     d = cand_dons[di]
                     ex_sc = float(P_ex[g][d] - P_ex[g][s])
                     sc = (s_sc + ex_sc + pen_intron
-                          + w_site * _site_ll(float(p_don[d]), eps_site,
-                                              log_pw))
+                          + w_site * sll(p_don, l_don, d))
                     dk = (d, (d - g) % 3)
                     cur = don_dp.get(dk)
                     if cur is None or sc > cur[0]:
@@ -1045,8 +1073,7 @@ def _viterbi_decode_strand(
                 if int_span_cap < 0.0:
                     int_span = max(int_span, int_span_cap)
                 edge_base = (int_span + motif_prior
-                             + w_site * _site_ll(float(p_acc[a - 1]),
-                                                 eps_site, log_pw)
+                             + w_site * sll(p_acc, l_acc, a - 1)
                              + (2.0 if (d, a) in hint_set else 0.0))
                 for ph, d_sc, dkey, cds_len_so_far, spos in dkeys:
                     if ph == 1 and (s_seq[d - 1] + s_seq[a:a + 2]) in stops:
@@ -1072,8 +1099,8 @@ def _viterbi_decode_strand(
                 u = _next_stop(stop_by_f, c0, g)
                 if u >= 0 and cds_len_so_far + (u + 3 - a) >= min_cds_len:
                     ex_sc = float(P_ex[g][u + 3] - P_ex[g][a])
-                    tot = a_sc + ex_sc + w_site * _site_ll(
-                        float(p_stop[u]), eps_site, log_pw)
+                    tot = a_sc + ex_sc + w_site * sll(
+                        p_stop, l_stop, u)
                     _record_stop(u, tot, akey, spos)
                 d_lo = bisect.bisect_left(cand_dons, a + min_exon)
                 d_hi = bisect.bisect_right(cand_dons, u + 2 if u >= 0 else L)
@@ -1081,8 +1108,7 @@ def _viterbi_decode_strand(
                     d = cand_dons[di]
                     ex_sc = float(P_ex[g][d] - P_ex[g][a])
                     sc = (a_sc + ex_sc + pen_intron
-                          + w_site * _site_ll(float(p_don[d]), eps_site,
-                                              log_pw))
+                          + w_site * sll(p_don, l_don, d))
                     dk = (d, (d - g) % 3)
                     cur = don_dp.get(dk)
                     if cur is None or sc > cur[0]:
