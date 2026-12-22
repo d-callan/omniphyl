@@ -631,9 +631,17 @@ def main():
         name, res_pkl, gff = parts[:3]
         contig = parts[3] if len(parts) > 3 else None
         print(f"\n===== {name}: loading {res_pkl}", flush=True)
-        pkl = pickle.load(open(res_pkl, "rb"))
-        ref_rows_all = parse_cds(gff)
-        res = _pick_contig(pkl["results"], ref_rows_all, contig)
+        try:
+            pkl = pickle.load(open(res_pkl, "rb"))
+            ref_rows_all = parse_cds(gff)
+            res = _pick_contig(pkl["results"], ref_rows_all, contig)
+        except SystemExit as e:
+            # _pick_contig sys.exits on a missing contig; record and
+            # continue to the next panel rather than losing every
+            # panel's measurements
+            print(f"  SKIP {name}: {e}", flush=True)
+            report["panels"][name] = {"error": str(e)}
+            continue
         seq_u = pkl["contig_seqs"][res.contig].upper()
         L = len(seq_u)
         rows = ref_rows_all[res.contig]
@@ -655,9 +663,14 @@ def main():
 
         print(f"  {res.contig} L={L:,} gcode={gcode} dom={dom} "
               f"rows={len(rows)}", flush=True)
-        row = analyze_contig(ref, seq_u, res, rows, feats, gcode, stops,
-                             starts, euk, args.device,
-                             do_decode=not args.no_decode)
+        try:
+            row = analyze_contig(ref, seq_u, res, rows, feats, gcode,
+                                 stops, starts, euk, args.device,
+                                 do_decode=not args.no_decode)
+        except Exception as e:
+            print(f"  SKIP {name}: analyze failed: {e}", flush=True)
+            report["panels"][name] = {"error": f"{type(e).__name__}: {e}"}
+            continue
         row["contig"] = res.contig
         row["gcode"] = gcode
         row["domain"] = dom
@@ -677,6 +690,8 @@ def main():
             print(f"  [intron] missed={itr['n_missed']}/{itr['n_true']} "
                   f"classes={itr['miss_classes']} "
                   f"flips={itr['int_sc_neg_unweight']}", flush=True)
+        if args.out:
+            json.dump(report, open(args.out, "w"), indent=1)
     if args.out:
         json.dump(report, open(args.out, "w"), indent=1)
         print(f"\nwrote {args.out}")
