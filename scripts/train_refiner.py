@@ -477,6 +477,23 @@ class DistributedWeightedSampler(Sampler):
         return self.n
 
 
+class RankShardSampler(Sampler):
+    """Deterministic strided shard of a dataset for DDP val passes
+    (B19): rank r yields indices r, r+world, r+2*world, ... in order.
+    No padding or repetition -- metric reduction across ranks after
+    the pass tolerates unequal shard sizes, unlike training samplers
+    which must keep step counts in lockstep."""
+
+    def __init__(self, n, num_replicas, rank):
+        self.idxs = list(range(rank, n, num_replicas))
+
+    def __iter__(self):
+        return iter(self.idxs)
+
+    def __len__(self):
+        return len(self.idxs)
+
+
 def _chunk_collate(batch):
     """Uniform torch.stack collate (items are already fixed-size,
     but this avoids default_collate's shared-memory resize path).
@@ -699,23 +716,74 @@ def _pair_loss_exact(tl, pairs, valid):
     (d, a) fully inside the chunk, both ends of THE SAME intron must
     fire jointly. Removes the hardcoded max_intron=5000 cap that
     silently skipped long introns.
+
+    B19: batched gather implementation. The v3 loop version sliced
+    tl one intron at a time, spawning one autograd node per pair
+    (each allocating a full [B, C, L] backward buffer) plus two
+    CUDA-CPU syncs per pair for the valid-mask check; on CDS-dense
+    batches this cost seconds per batch in backward alone. The
+    vectorized form is mathematically identical: pairs whose either
+    endpoint is out of chunk bounds are dropped at flatten time
+    (python-side), pairs touching padding are zeroed out of the
+    masked mean. When every pair is excluded the result is exactly
+    0.0 with zero gradient, matching the loop's ``tl.sum() * 0.0``
+    fallback (numerator is identically 0, so the clamped denominator
+    is never actually divided into anything).
     """
-    losses = []
     Lc = tl.shape[-1]
-    for b, rows in enumerate(pairs):
-        for d, a, plus in rows:
-            if not (0 <= d < Lc and 0 <= a < Lc):
-                continue
-            if valid is not None and (
-                    valid[b, d] == 0 or valid[b, a] == 0):
-                continue
-            don_ch = S_DON_P if plus else S_DON_M
-            acc_ch = S_ACC_P if plus else S_ACC_M
-            losses.append(1.0 - torch.sigmoid(tl[b, don_ch, d])
-                          * torch.sigmoid(tl[b, acc_ch, a]))
-    if not losses:
+    rows = [(b, S_DON_P if plus else S_DON_M, d,
+             S_ACC_P if plus else S_ACC_M, a)
+            for b, rs in enumerate(pairs) for d, a, plus in rs
+            if 0 <= d < Lc and 0 <= a < Lc]
+    if not rows:
         return tl.sum() * 0.0
-    return torch.stack(losses).mean()
+    idx = torch.tensor(rows, dtype=torch.long, device=tl.device)
+    pd = torch.sigmoid(tl[idx[:, 0], idx[:, 1], idx[:, 2]])
+    pa = torch.sigmoid(tl[idx[:, 0], idx[:, 3], idx[:, 4]])
+    loss = 1.0 - pd * pa
+    if valid is None:
+        return loss.mean()
+    m = valid[idx[:, 0], idx[:, 2]] * valid[idx[:, 0], idx[:, 4]]
+    return (loss * m).sum() / m.sum().clamp(min=1.0)
+
+
+def _flatten_compete(compete):
+    """Flatten per-item competing-start rows into device-independent
+    (b, channel, sorted_candidates, target_index) tuples, applying
+    the len>=2 / s0-in-candidates filters shared by the loss and the
+    accuracy metric (B19: single source for both)."""
+    flat = []
+    for b, rows in enumerate(compete):
+        for s0, cands, plus in rows:
+            if len(cands) < 2 or s0 not in cands:
+                continue
+            sc = sorted(cands)
+            flat.append((b, S_START_P if plus else S_START_M,
+                         sc, sc.index(s0)))
+    return flat
+
+
+def _compete_logits(tl, flat):
+    """Batched [M, K] start-logit matrix for flattened competing
+    sets; padded columns (sets shorter than the batch max) are
+    filled with -1e9 so they can never win the softmax/argmax."""
+    K = max(len(f[2]) for f in flat)
+    M = len(flat)
+    idx = torch.zeros((M, K), dtype=torch.long)
+    mlen = torch.zeros(M, dtype=torch.long)
+    for i, (_b, _ch, sc, _t) in enumerate(flat):
+        idx[i, :len(sc)] = torch.tensor(sc, dtype=torch.long)
+        mlen[i] = len(sc)
+    dev = tl.device
+    bi = torch.tensor([f[0] for f in flat], dtype=torch.long,
+                      device=dev)
+    ci = torch.tensor([f[1] for f in flat], dtype=torch.long,
+                      device=dev)
+    idx = idx.to(dev)
+    logits = tl[bi[:, None], ci[:, None], idx]
+    pad = (torch.arange(K, device=dev)[None, :]
+           >= mlen.to(dev)[:, None])
+    return logits.masked_fill(pad, -1e9)
 
 
 def _orf_start_loss(tl, compete):
@@ -727,21 +795,18 @@ def _orf_start_loss(tl, compete):
     Shine-Dalgarno, Kozak context, non-ATG starts, and operon
     boundaries end-to-end instead of memorizing organism-specific
     heuristics.
+
+    B19: batched gather. F.cross_entropy over the [M, K] matrix with
+    default mean reduction equals the loop's mean of per-gene CEs;
+    -1e9 padding columns contribute ~0 to every softmax denominator.
     """
-    losses = []
-    for b, rows in enumerate(compete):
-        for s0, cands, plus in rows:
-            if len(cands) < 2 or s0 not in cands:
-                continue
-            ch = S_START_P if plus else S_START_M
-            idx = torch.tensor(sorted(cands), device=tl.device)
-            logits = tl[b, ch, idx][None]
-            tgt = int(sorted(cands).index(s0))
-            losses.append(F.cross_entropy(
-                logits, torch.tensor([tgt], device=tl.device)))
-    if not losses:
+    flat = _flatten_compete(compete)
+    if not flat:
         return tl.sum() * 0.0
-    return torch.stack(losses).mean()
+    logits = _compete_logits(tl, flat)
+    tgt = torch.tensor([f[3] for f in flat], dtype=torch.long,
+                       device=tl.device)
+    return F.cross_entropy(logits, tgt)
 
 
 def _phase_loss(tl, y_site, min_intron, max_intron):
@@ -776,6 +841,25 @@ def _phase_loss(tl, y_site, min_intron, max_intron):
     return torch.stack(losses).mean()
 
 
+def _site_windows(t, nz, half, oob_fill):
+    """Batched +-half bp windows of channel t around labelled sites.
+
+    nz: [N, 3] (batch, channel, pos) nonzero index into the site
+    tensor. Returns (windows [N, 2*half+1], in_bounds mask [N,
+    2*half+1]) where out-of-bounds positions (chunk edges) are filled
+    with oob_fill and flagged False. Scanning order within a window
+    is strictly increasing absolute position, matching the looped
+    implementation's slice order exactly (B19)."""
+    L = t.shape[-1]
+    b, ch, p = nz[:, 0], nz[:, 1], nz[:, 2]
+    offs = torch.arange(-half, half + 1, device=t.device)
+    pos = p[:, None] + offs[None, :]
+    inb = (pos >= 0) & (pos < L)
+    posc = pos.clamp(0, L - 1)
+    win = t[b[:, None], ch[:, None], posc]
+    return torch.where(inb, win, torch.full_like(win, oob_fill)), inb
+
+
 def _peak_loss(tl, y_site, half=6):
     """Local peak-localization CE: at each annotated site, softmax over
     the +-half bp window of that channel's logits with the label
@@ -783,40 +867,36 @@ def _peak_loss(tl, y_site, half=6):
     independently and is satisfied by a bump anywhere near the site;
     this term requires the channel's local argmax to sit exactly on
     the annotated boundary, which is what the decoder's site-maxima
-    scan actually reads."""
-    losses = []
-    for b in range(tl.shape[0]):
-        for ch in range(N_SITES):
-            for p in (y_site[b, ch] > 0.5).nonzero()[:, 0]:
-                p = int(p)
-                lo = max(0, p - half)
-                hi = min(tl.shape[-1], p + half + 1)
-                if hi - lo < 3:
-                    continue
-                tgt = int(y_site[b, ch, lo:hi].argmax())
-                losses.append(F.cross_entropy(
-                    tl[b, ch, lo:hi][None],
-                    torch.tensor([tgt], device=tl.device)))
-    if not losses:
+    scan actually reads.
+
+    B19: batched gather. The loop version truncated windows at chunk
+    edges; the batched form pads those positions with -1e9 logits
+    (~zero softmax weight) and 0 labels, which is exactly equivalent
+    since the labelled site itself is always in bounds. argmax tie
+    order is unchanged (both scan low-to-high absolute position)."""
+    nz = (y_site > 0.5).nonzero(as_tuple=False)
+    if nz.shape[0] == 0:
         return tl.sum() * 0.0
-    return torch.stack(losses).mean()
+    win, inb = _site_windows(tl, nz, half, -1e9)
+    lab, _inb2 = _site_windows(y_site, nz, half, 0.0)
+    tgt = lab.argmax(dim=1)
+    return F.cross_entropy(win, tgt)
 
 
 def _peak_acc(tl, y_site, half=6):
     """Fraction of annotated sites whose predicted site-probability
     local argmax (+-half bp) sits on the exact labelled position --
-    the decode-time quantity the sharp site loss optimizes."""
-    p = torch.sigmoid(tl)
-    n = ok = 0
-    for b in range(tl.shape[0]):
-        for ch in range(N_SITES):
-            for pos in (y_site[b, ch] > 0.5).nonzero()[:, 0]:
-                pos = int(pos)
-                lo = max(0, pos - half)
-                hi = min(p.shape[-1], pos + half + 1)
-                n += 1
-                ok += int(int(p[b, ch, lo:hi].argmax()) + lo == pos)
-    return ok / max(n, 1)
+    the decode-time quantity the sharp site loss optimizes.
+
+    B19: batched. The labelled position always sits at window offset
+    exactly `half` in the fixed-width gather (it is never out of
+    bounds), so hit <=> argmax == half; edge masking is identical to
+    the loop's truncated windows."""
+    nz = (y_site > 0.5).nonzero(as_tuple=False)
+    if nz.shape[0] == 0:
+        return 0.0
+    win, _inb = _site_windows(torch.sigmoid(tl), nz, half, -1e9)
+    return float((win.argmax(dim=1) == half).float().mean())
 
 
 def _nuc_counts(sl, y_state):
@@ -852,19 +932,18 @@ def _nuc_f1(sl, y_state):
 
 def _start_compete_acc(tl, compete):
     """Fraction of annotated starts whose start-logit argmax within
-    the competing set lands exactly on the annotated position."""
-    n = ok = 0
-    for b, rows in enumerate(compete):
-        for s0, cands, plus in rows:
-            if len(cands) < 2 or s0 not in cands:
-                continue
-            ch = S_START_P if plus else S_START_M
-            idx = sorted(cands)
-            am = int(torch.tensor(
-                [float(tl[b, ch, c]) for c in idx]).argmax())
-            n += 1
-            ok += int(idx[am] == s0)
-    return ok / max(n, 1)
+    the competing set lands exactly on the annotated position.
+
+    B19: batched. Candidate positions are distinct, so position
+    equality (loop form) is index equality against the sorted-candidate
+    target index; -1e9 padded columns never win the argmax."""
+    flat = _flatten_compete(compete)
+    if not flat:
+        return 0.0
+    logits = _compete_logits(tl, flat)
+    tgt = torch.tensor([f[3] for f in flat], dtype=torch.long,
+                       device=tl.device)
+    return float((logits.argmax(dim=1) == tgt).float().mean())
 
 
 def _split_items(tr_pairs, val_pairs, val_seqids, val_frac, seed):
@@ -914,6 +993,20 @@ def _split_items(tr_pairs, val_pairs, val_seqids, val_frac, seed):
                     seen.add(g)
                     bp_of[g] = len(it[0])
             total_bp = sum(bp_of.values()) or 1
+            def _span_holdout(g0):
+                # contiguous 10% span at a seqid-deterministic offset
+                # inside the middle 80%; crc32 is stable across
+                # processes (hash() is salted)
+                import zlib
+                L = bp_of[g0]
+                span = max(int(0.10 * L), 1)
+                frac = zlib.crc32((str(gid) + ":" + g0).encode()) / 2**32
+                lo = int(0.1 * L)
+                hi = max(int(0.9 * L) - span, lo)
+                off = lo + int(frac * max(hi - lo, 0))
+                off = min(max(off, 0), max(L - span, 0))
+                return (off, off + span)
+
             if len(contigs) > 1:
                 big = [c for c in contigs
                        if bp_of[c] >= 0.10 * total_bp]
@@ -921,23 +1014,32 @@ def _split_items(tr_pairs, val_pairs, val_seqids, val_frac, seed):
                 # largest contig overall
                 held = (min(big, key=lambda c: bp_of[c]) if big
                         else max(contigs, key=lambda c: bp_of[c]))
-                for it, g in pairs:
-                    (out_val if g == held else out_tr).append(it)
+                if bp_of[held] <= 0.20 * total_bp:
+                    for it, g in pairs:
+                        (out_val if g == held else out_tr).append(it)
+                else:
+                    # B19: whole-contig holdout is preferred (cleanest
+                    # train/val separation) but capped at 20% of the
+                    # genome's bases -- for few-large-chromosome
+                    # genomes the smallest >=10% contig can be 30-50%
+                    # of all training sequence, which both starves
+                    # training and inflates val time. Fall back to the
+                    # same contiguous-span holdout single-contig
+                    # genomes use, keeping the rest of that contig in
+                    # training. (20%: small enough to bound the loss,
+                    # large enough that ordinary multi-chromosome
+                    # genomes still get the cleaner whole-contig path.)
+                    vspan = _span_holdout(held)
+                    for it, g in pairs:
+                        if g == held:
+                            it9 = tuple(it) + (vspan,)
+                            out_tr.append(it9)
+                            out_val.append(it9)
+                        else:
+                            out_tr.append(it)
             else:
-                # single contig: contiguous 10% span at a
-                # seqid-deterministic offset inside the middle 80%
-                g0 = contigs[0]
-                L = bp_of[g0]
-                span = max(int(0.10 * L), 1)
-                # crc32 is stable across processes (hash() is salted);
-                # the span sits inside the middle 80% of the contig
-                import zlib
-                frac = zlib.crc32((str(gid) + ":" + g0).encode()) / 2**32
-                lo = int(0.1 * L)
-                hi = max(int(0.9 * L) - span, lo)
-                off = lo + int(frac * max(hi - lo, 0))
-                off = min(max(off, 0), max(L - span, 0))
-                vspan = (off, off + span)
+                # single contig: contiguous 10% span holdout
+                vspan = _span_holdout(contigs[0])
                 for it, g in pairs:
                     it9 = tuple(it) + (vspan,)
                     out_tr.append(it9)
@@ -1252,6 +1354,7 @@ def main():
                            chunk=chunk, chunk_stride=chunk_stride)
     trn_kw = dict(batch_size=args.batch_size,
                   num_workers=args.num_workers,
+                  pin_memory=(dev == "cuda"),
                   collate_fn=_chunk_collate)
     # B1: CDS-stratified per-genome sampling. Every genome contributes
     # equal total weight regardless of assembly size; within a genome
@@ -1277,13 +1380,29 @@ def main():
     trn_sampler = DistributedWeightedSampler(
         weights, num_replicas=world, rank=rank, seed=args.seed)
     trn = DataLoader(trn_ds, sampler=trn_sampler, **trn_kw)
-    val = DataLoader(RefinerChunks(val_items, args.evidence_weight,
-                                   p_no_ev=0.0, seed=args.seed,
-                                   chunk=chunk,
-                                   chunk_stride=chunk_stride,
-                                   p_drop_s1=0.0, val_mode=True),
+    val_ds = RefinerChunks(val_items, args.evidence_weight,
+                           p_no_ev=0.0, seed=args.seed,
+                           chunk=chunk,
+                           chunk_stride=chunk_stride,
+                           p_drop_s1=0.0, val_mode=True)
+    # B19: shard val across ranks (each rank used to evaluate the
+    # ENTIRE val set redundantly) and feed it with the same worker
+    # count as training (it previously ran num_workers=0, so the
+    # python-side chunk building of ~20k val chunks was fully
+    # serialized inside every epoch). The strided order is
+    # deterministic and epoch-invariant -- val metrics are reduced
+    # across ranks below, so checkpoint selection sees exactly the
+    # full val set as before.
+    val_sampler = (RankShardSampler(len(val_ds), world, rank)
+                   if world > 1 else None)
+    val = DataLoader(val_ds,
                      batch_size=args.batch_size,
+                     sampler=val_sampler,
+                     num_workers=args.num_workers,
+                     pin_memory=(dev == "cuda"),
                      collate_fn=_chunk_collate)
+    vperm = (val_sampler.idxs if val_sampler is not None
+             else list(range(len(val_ds))))
     if is_main:
         print(f"chunks: {len(trn.dataset)} train / "
               f"{len(val.dataset)} val "
@@ -1369,9 +1488,12 @@ def main():
         refiner.eval()
         # B2: per-genome accumulated TP/FP/FN -> macro-averaged nucF1,
         # so a giant L. major val contig can't dominate the checkpoint
-        # selection metric. val batches are contiguous chunks of the
-        # dataset in order (no shuffle), so batch bi covers dataset
-        # chunk indices [bi*bs, (bi+1)*bs).
+        # selection metric.
+        # B19: batch bi covers this rank's shard positions
+        # vperm[bi*bs, (bi+1)*bs); per-rank accumulators are merged
+        # across ranks after the pass so every rank computes the same
+        # selection metric bit-for-bit (gathered lists are in rank
+        # order everywhere).
         vloss, pacc, cacc = [], [], []
         per_gid = defaultdict(lambda: [0, 0, 0])  # gid -> [tp, fp, fn]
         val_gids = val.dataset.chunk_gid
@@ -1387,32 +1509,55 @@ def main():
                     vloss.append(float(refiner_loss(
                         sl, tl, pl, y_state, y_site, y_phase,
                         pairs=pairs, compete=compete)))
+                    # B19: metrics stay on-device -- the vectorized
+                    # forms no longer need the per-batch 17 MB
+                    # float().cpu() round-trips of the loop versions
+                    pacc.append(_peak_acc(tl, y_site))
+                    cacc.append(_start_compete_acc(tl, compete))
                 slc, ysc = sl.float().cpu(), y_state.cpu()
                 for j in range(slc.shape[0]):
-                    g = val_gids[min(bi * bs + j, len(val_gids) - 1)]
+                    g = val_gids[vperm[bi * bs + j]]
                     tp, fp, fn = _nuc_counts(
                         slc[j:j + 1], ysc[j:j + 1])
                     acc = per_gid[g]
                     acc[0] += tp
                     acc[1] += fp
                     acc[2] += fn
-                pacc.append(_peak_acc(tl.float().cpu(),
-                                      y_site.cpu()))
-                cacc.append(_start_compete_acc(tl.float().cpu(),
-                                               compete))
+        if world > 1:
+            gathered = [None] * world
+            dist.all_gather_object(
+                gathered,
+                (dict(per_gid), sum(vloss), len(vloss),
+                 sum(pacc), len(pacc), sum(cacc), len(cacc)))
+        else:
+            gathered = [(dict(per_gid), sum(vloss), len(vloss),
+                         sum(pacc), len(pacc),
+                         sum(cacc), len(cacc))]
+        per_gid = defaultdict(lambda: [0, 0, 0])
+        vl_sum = vl_n = pk_sum = pk_n = ck_sum = ck_n = 0.0
+        for gid_d, vs, vn, ps, pn, cs, cn in gathered:
+            for g, c in gid_d.items():
+                acc = per_gid[g]
+                acc[0] += c[0]
+                acc[1] += c[1]
+                acc[2] += c[2]
+            vl_sum += vs; vl_n += vn
+            pk_sum += ps; pk_n += pn
+            ck_sum += cs; ck_n += cn
         f1_per = [2 * c[0] / max(2 * c[0] + c[1] + c[2], 1)
                   for c in per_gid.values()]
         f1 = float(np.mean(f1_per)) if f1_per else 0.0
         sn = sp = 0.0  # per-genome sn/sp folded into the macro F1
-        pk = float(np.mean(pacc)) if pacc else 0.0
-        ck_acc = float(np.mean(cacc)) if cacc else 0.0
+        pk = pk_sum / max(pk_n, 1)
+        ck_acc = ck_sum / max(ck_n, 1)
+        vloss_mean = vl_sum / max(vl_n, 1)
         # B2: checkpoint selection balances structure (nucF1) with
         # exact start placement -- the prokaryotic-start failure mode
         # nucF1 alone is blind to
         sel = 0.5 * f1 + 0.5 * ck_acc
         if is_main:
             print(f"ep {ep + 1}: train {tot / max(nb, 1):.4f} "
-                  f"val {np.mean(vloss):.4f} nucF1 {f1:.3f} "
+                  f"val {vloss_mean:.4f} nucF1 {f1:.3f} "
                   f"peakAcc {pk:.3f} compAcc {ck_acc:.3f} "
                   f"sel {sel:.3f}",
                   flush=True)

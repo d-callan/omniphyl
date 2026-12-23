@@ -319,6 +319,251 @@ def test_ckpt_roundtrip_v2_v3():
         check("state_w in ckpt", r.state_w == [1.0] * 7, r.state_w)
 
 
+# ------------------------------------------------------ B19 equivalence --
+# Reference implementations: verbatim copies of the pre-B19 Python-looped
+# loss/metric functions. The vectorized replacements in train_refiner must
+# match their values AND gradients on every input distribution below.
+
+import torch.nn.functional as F  # noqa: E402
+
+
+def _ref_pair_loss_exact(tl, pairs, valid):
+    losses = []
+    Lc = tl.shape[-1]
+    for b, rows in enumerate(pairs):
+        for d, a, plus in rows:
+            if not (0 <= d < Lc and 0 <= a < Lc):
+                continue
+            if valid is not None and (
+                    valid[b, d] == 0 or valid[b, a] == 0):
+                continue
+            don_ch = tr.S_DON_P if plus else tr.S_DON_M
+            acc_ch = tr.S_ACC_P if plus else tr.S_ACC_M
+            losses.append(1.0 - torch.sigmoid(tl[b, don_ch, d])
+                          * torch.sigmoid(tl[b, acc_ch, a]))
+    if not losses:
+        return tl.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def _ref_orf_start_loss(tl, compete):
+    losses = []
+    for b, rows in enumerate(compete):
+        for s0, cands, plus in rows:
+            if len(cands) < 2 or s0 not in cands:
+                continue
+            ch = tr.S_START_P if plus else tr.S_START_M
+            idx = torch.tensor(sorted(cands), device=tl.device)
+            logits = tl[b, ch, idx][None]
+            tgt = int(sorted(cands).index(s0))
+            losses.append(F.cross_entropy(
+                logits, torch.tensor([tgt], device=tl.device)))
+    if not losses:
+        return tl.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def _ref_peak_loss(tl, y_site, half=6):
+    losses = []
+    for b in range(tl.shape[0]):
+        for ch in range(tr.N_SITES):
+            for p in (y_site[b, ch] > 0.5).nonzero()[:, 0]:
+                p = int(p)
+                lo = max(0, p - half)
+                hi = min(tl.shape[-1], p + half + 1)
+                if hi - lo < 3:
+                    continue
+                tgt = int(y_site[b, ch, lo:hi].argmax())
+                losses.append(F.cross_entropy(
+                    tl[b, ch, lo:hi][None],
+                    torch.tensor([tgt], device=tl.device)))
+    if not losses:
+        return tl.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def _ref_peak_acc(tl, y_site, half=6):
+    p = torch.sigmoid(tl)
+    n = ok = 0
+    for b in range(tl.shape[0]):
+        for ch in range(tr.N_SITES):
+            for pos in (y_site[b, ch] > 0.5).nonzero()[:, 0]:
+                pos = int(pos)
+                lo = max(0, pos - half)
+                hi = min(p.shape[-1], pos + half + 1)
+                n += 1
+                ok += int(int(p[b, ch, lo:hi].argmax()) + lo == pos)
+    return ok / max(n, 1)
+
+
+def _ref_start_compete_acc(tl, compete):
+    n = ok = 0
+    for b, rows in enumerate(compete):
+        for s0, cands, plus in rows:
+            if len(cands) < 2 or s0 not in cands:
+                continue
+            ch = tr.S_START_P if plus else tr.S_START_M
+            idx = sorted(cands)
+            am = int(torch.tensor(
+                [float(tl[b, ch, c]) for c in idx]).argmax())
+            n += 1
+            ok += int(idx[am] == s0)
+    return ok / max(n, 1)
+
+
+def _rand_inputs(seed, B=3, L=320, n_site=6, n_pair=4, n_comp=4):
+    """Randomized loss inputs incl. chunk-edge sites, padded tails,
+    ragged competing sets and out-of-bounds pairs."""
+    g = torch.Generator().manual_seed(seed)
+    tl = torch.randn(B, 8, L, generator=g)
+    y_site = torch.zeros(B, 8, L)
+    rng = np.random.default_rng(seed)
+    for b in range(B):
+        for ch in range(8):
+            k = rng.integers(1, n_site + 1)
+            # positions biased toward the edges: exercises the
+            # truncated-window equivalence paths
+            pos = np.concatenate([
+                rng.integers(0, 10, size=max(k // 2, 1)),
+                rng.integers(10, L, size=max(k - k // 2, 1))])
+            y_site[b, ch, pos] = 1.0
+    valid = torch.ones(B, L)
+    valid[:, -20:] = 0.0  # padded tail
+    pairs, compete = [], []
+    for b in range(B):
+        pr = []
+        for _i in range(n_pair):
+            d = int(rng.integers(0, L - 60))
+            a = d + int(rng.integers(35, 60))
+            if rng.random() < 0.25:
+                a = L - 5  # inside padding -> must be excluded
+            if rng.random() < 0.15:
+                a = L + 40  # out of chunk -> dropped at flatten time
+            pr.append((d, a, bool(rng.random() < 0.5)))
+        pairs.append(pr)
+        cr = []
+        for _i in range(n_comp):
+            s0 = int(rng.integers(30, L - 60))
+            extra = sorted(s0 + 3 * int(x)
+                           for x in rng.integers(1, 30,
+                                                 size=int(
+                                                     rng.integers(1, 4))))
+            extra = [x for x in extra if x < L]
+            cands = sorted({s0} | set(extra))
+            cr.append((s0, cands, bool(rng.random() < 0.5)))
+        # degenerate rows the filters must drop
+        cr.append((5, [5], True))            # len < 2
+        cr.append((999, [5, 8], True))       # s0 not in cands
+        compete.append(cr)
+    return tl, y_site, valid, pairs, compete
+
+
+def test_b19_loss_equivalence():
+    print("[B19 loss equivalence]")
+    import torch.nn.functional as F
+    for seed in range(4):
+        tl, y_site, valid, pairs, compete = _rand_inputs(seed)
+        for name, new_fn, ref_fn, args in (
+            ("pair", tr._pair_loss_exact, _ref_pair_loss_exact,
+             (pairs, valid)),
+            ("orf_start", tr._orf_start_loss, _ref_orf_start_loss,
+             (compete,)),
+            ("peak", tr._peak_loss, _ref_peak_loss, (y_site,)),
+        ):
+            t1 = tl.clone().requires_grad_(True)
+            t2 = tl.clone().requires_grad_(True)
+            v_new = new_fn(t1, *args)
+            v_ref = ref_fn(t2, *args)
+            check(f"{name} value seed{seed}",
+                  torch.allclose(v_new, v_ref, atol=1e-5),
+                  (float(v_new), float(v_ref)))
+            v_new.backward()
+            v_ref.backward()
+            check(f"{name} grad seed{seed}",
+                  torch.allclose(t1.grad, t2.grad, atol=1e-4),
+                  float((t1.grad - t2.grad).abs().max()))
+    # empty-input fallbacks are exactly 0.0
+    tl0 = torch.randn(1, 8, 64, requires_grad=True)
+    check("pair empty fallback zero",
+          float(tr._pair_loss_exact(tl0, [[]], torch.ones(1, 64))) == 0.0)
+    check("orf empty fallback zero",
+          float(tr._orf_start_loss(tl0, [[]])) == 0.0)
+    check("peak empty fallback zero",
+          float(tr._peak_loss(tl0, torch.zeros(1, 8, 64))) == 0.0)
+    # all-pairs-padded fallback is exactly 0.0 (regression: the
+    # masked-mean denominator clamp must not manufacture nonzero loss)
+    v0 = torch.ones(1, 64)
+    v0[0, :] = 0.0
+    lp = tr._pair_loss_exact(tl0, [[(10, 40, True)]], v0)
+    check("pair all-padded zero", float(lp) == 0.0, float(lp))
+
+
+def test_b19_metric_equivalence():
+    print("[B19 metric equivalence]")
+    for seed in range(4):
+        tl, y_site, valid, pairs, compete = _rand_inputs(seed)
+        a_new = tr._peak_acc(tl, y_site)
+        a_ref = _ref_peak_acc(tl, y_site)
+        check(f"peak_acc seed{seed}", abs(a_new - a_ref) < 1e-6,
+              (a_new, a_ref))
+        c_new = tr._start_compete_acc(tl, compete)
+        c_ref = _ref_start_compete_acc(tl, compete)
+        check(f"compete_acc seed{seed}", abs(c_new - c_ref) < 1e-6,
+              (c_new, c_ref))
+    # determinism check on ties: flat logits -> argmax picks first
+    # scan position in both implementations
+    tl = torch.zeros(1, 8, 100)
+    ys = torch.zeros(1, 8, 100)
+    ys[0, 0, 50] = 1.0
+    check("peak_acc tie order",
+          tr._peak_acc(tl, ys) == _ref_peak_acc(tl, ys))
+
+
+def test_rank_shard_sampler():
+    print("[rank shard sampler]")
+    s0 = tr.RankShardSampler(10, 2, 0)
+    s1 = tr.RankShardSampler(10, 2, 1)
+    check("shard disjoint union",
+          sorted(list(s0) + list(s1)) == list(range(10)))
+    check("shard strided order", list(s0) == [0, 2, 4, 6, 8], list(s0))
+    check("shard uneven split",
+          list(tr.RankShardSampler(7, 3, 2)) == [2, 5])
+    check("shard len", len(tr.RankShardSampler(10, 2, 1)) == 5)
+
+
+def test_split_holdout_cap():
+    print("[split holdout cap]")
+    # a genome whose contigs are 45/55% of its bases: the smallest
+    # >=10% contig exceeds the 20% cap, so the holdout must fall back
+    # to a contiguous 10% span -- most of BOTH contigs stays in train
+    L1, L2 = 4500, 5500
+    it1 = mkitem(L1, gid=0, cds_to=2000)
+    it2 = mkitem(L2, gid=0, cds_to=2000)
+    # (item, group) pairs: two contigs in one genome, fwd only for
+    # test simplicity
+    tr_pairs = [(it1, "c1"), (it2, "c2")]
+    trn, val = tr._split_items(tr_pairs, [], set(), 0.1, 0)
+    check("capped holdout keeps contigs in train",
+          len(trn) == 2 and len(val) == 1, (len(trn), len(val)))
+    # val item must carry the span annotation at index 9
+    check("span annotated on val item",
+          len(val[0]) >= 10 and isinstance(val[0][-1], tuple),
+          val[0][-1] if len(val[0]) >= 10 else None)
+    # a genome with one small contig (15%) among several large ones:
+    # small contig is under the cap -> whole-contig holdout as before
+    small = mkitem(1500, gid=1, cds_to=600)
+    bigs = [mkitem(3000, gid=1, cds_to=1200) for _ in range(3)]
+    pairs2 = [(small, "s")] + [(b, f"big{i}") for i, b in
+                               enumerate(bigs)]
+    trn2, val2 = tr._split_items(pairs2, [], set(), 0.1, 0)
+    check("small contig whole-holdout",
+          len(val2) == 1 and len(trn2) == 3,
+          (len(trn2), len(val2)))
+    check("whole-contig val items unspanned",
+          len(val2[0]) < 10 or not isinstance(val2[0][-1], tuple)
+          or val2[0] is small, "spanned")
+
+
 if __name__ == "__main__":
     for f in list(sys.modules[__name__].__dict__.values()):
         if callable(f) and getattr(f, "__name__", "").startswith(
