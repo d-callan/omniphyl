@@ -181,6 +181,42 @@ Worth scrutinizing two items in `scripts/train_refiner.py` to keep the codebase 
 1. **`_peak_loss` vs `_orf_start_loss`:** `_peak_loss(half=6)` sharpens *all 8* site channels (starts, stops, donors, acceptors) to exact 1-bp precision; `_orf_start_loss` specifically ranks in-frame competing start codons up to `±150 bp` (stopping at in-frame stops / splice donors). They are complementary, both universal across all domains, and once vectorized each is ~12 lines of code. Keeping both is justified.
 2. **Validation split (`_split_items`):** Currently produces 20,096 val chunks (30.3% of dataset!) because multi-contig genomes hold out an entire contig `>= 10%` bp. Using the **same contiguous 10% span holdout (with 1-chunk buffer)** for large-contig genomes where the smallest `>=10%` contig exceeds 20% of the genome's bp keeps val at a clean ~10% (~6,500 chunks) and returns ~13,500 chunks to training!
 
+### 4.3 Phase 0 Measured Results (v2 artifacts, `docs/phase0/`, job 1263931)
+
+Both diagnostics ran against the existing v2 bundle. Raw JSONs: `docs/phase0/diag_euk_tracks.json`, `docs/phase0/audit_prok_margins.json`.
+
+**0A — Eukaryotic track forensics** (`diag_euk_tracks.py`):
+
+| Panel | Stage-1 `p_coding` PR-AUC | coding bp frac | decoded nucF1 | decoded exonF1 | zero-S1 decoded nucF1 | Δ nucF1 |
+|---|---:|---:|---:|---:|---:|---:|
+| chicken | 0.214 | 3.6% | 0.794 | 0.55 | 0.488 | **−0.306** |
+| rice | 0.266 | 9.3% | 0.730 | 0.55 | 0.605 | −0.125 |
+| pvivax (control) | 0.906 | 50.6% | 0.990 | 0.78 | 0.979 | −0.010 |
+| agambiae | 0.432 | 7.9% | 0.869 | 0.64 | 0.853 | −0.016 |
+| hsapiens chr22 | 0.141 | 1.5% | 0.740 | 0.45 | 0.236 | **−0.504** |
+
+Applying the §3.3 decision matrix:
+
+- **Stage-1 PR-AUC on chicken/rice is < 0.55 (0.21 / 0.27)** — and it is *not* prior shift: PR-AUC is threshold-independent. Human chr22 (0.14) is worst. **Stage-1 is genuinely weak on large-euk exons** — consistent with 50 bp bin dilution of ~120 bp exons (§5.1).
+- **The zero-S1 probe makes this load-bearing:** on human/chicken the refiner leans heavily on Stage-1 tracks (removing them collapses human decoded nucF1 0.740 → 0.236). On compact genomes (pvivax, agambiae) the refiner mostly ignores them. So weak Stage-1 signal is the *ceiling* on large euks — and the `p_drop_s1` training hedge is validated as correct.
+- **Decision per matrix:** still run Phase 2 (refiner v3) first; trigger Stage-1 work **only if v3 still misses chicken/rice gates**. When triggered, prefer the cheap **frozen-backbone coding-head recalibration (~1–2 SUs)** before any full Stage-1 retrain (~22 SUs).
+- **Intron "misses" are substantially an evaluation artifact:** the dominant intron-miss classes are `alt_splice_shared_donor`/`alt_splice_shared_acceptor` — the model fires the canonical junction correctly but is penalized for not firing alternative-isoform junctions it was never trained on (`canonical_isoform_only=True`). `whole_gene_missed` introns (human ~4.7k, chicken ~2.7k) are the real failure signal. Eval reporting should separate alt-splice junctions from canonical ones before drawing conclusions from intron-recall numbers.
+
+**0B — Prokaryotic start-margin audit** (`audit_prok_starts.py --score-margins`):
+
+| Genome | shifted-start genes | SD sign-test z | pos-control canon-SD frac | decoy canon-SD frac |
+|---|---:|---:|---:|---:|
+| bsub | 924 | **+22.8** | 0.693 | 0.068 |
+| myco | 117 | −0.83 (ns) | 0.110 | 0.034 |
+| mjan | 263 | **+7.3** | 0.245 | 0.110 |
+| t7 | 6 | +2.24 (small n) | 1.000 | 0.111 |
+
+- **15–18% of predicted starts are shifted** from reference; where SD motifs matter (bsub, mjan), reference starts carry far stronger canonical SD motifs than the model's shifted picks — the shifts are genuine model errors, not annotation noise. myco shows no signal either way (mycoplasma barely uses canonical SD: 11% even in positive control), so its start errors need a different explanation.
+- When the model disagrees with reference, its own margins overwhelmingly prefer its (wrong) shifted choice — confident-but-wrong, consistent with **B12** (`ATA/ATT/ATC/CTG` flooding the candidate set with ~2.5× spurious starts) corrupting start competition. B12 is a zero-retrain decoder fix.
+- Prodigal cross-check: omni-only-wrong and prodigal-only-wrong counts are similar magnitude, and `ref_outlier` cases (both disagree with ref) confirm reference starts aren't gold either — but the SD sign test shows the *direction* of omni's errors is real.
+
+**Net Phase 0 verdict:** prokaryotic start errors → fix in decoder/training (B12, `_orf_start_loss`); large-euk gaps → Stage-1 signal is genuinely weak, refiner v3 first, frozen-head recalibration as the cheap fallback. No Phase 0 result contradicts the Phase 1 + Phase 2 plan; all gates point to proceeding.
+
 ---
 
 ## 5. Should We Change Stage-1 Architecture or Training Corpora Instead (or Also)?
@@ -212,32 +248,29 @@ There are **two real, verified flaws** in Stage-1 v2's coding track — plus one
 
 ## 6. Recommended Action Plan (Simplest, Cheapest, Evidence-Gated)
 
-Instead of blindly resuming a slow 5.1M-param screen before knowing what is broken on chicken/rice or whether `h=96` already solves the problem:
+Steps 0–2 are **complete** (see §1.3 and §4.3 for measured results). What remains, in order:
 
-1. **Step 0 — Check Vista state & finish Phase 0 diagnostics (~20 min, 0.3 SUs):**
-   - Verify whether cachefix job `1261567` finished and `$SCRATCH/omniphyl-tol/refiner_v2/stage1_cache/GCF_000001405.40_heldout.res.pkl` exists (all 3 human contigs).
-   - Run `06_phase0_diag.sbatch` (`diag_euk_tracks.py` + `audit_prok_starts.py --score-margins`).
-   - Read the actual numbers: Stage-1 PR-AUC on chicken/rice, `zero_s1` ablation, `int_sc_neg` raw vs unweighted `p_int`, rice `extra=513` FP attribution, and intron-length cliff.
-2. **Step 1 — Fix throughput bug B19 in `scripts/train_refiner.py` (local code + unit tests, ~1 h work):**
-   - Vectorize `_peak_loss`, `_pair_loss_exact`, `_orf_start_loss` (and `_peak_acc`, `_start_compete_acc`), verified by unit tests checking bit-level/numerical equivalence against the loop implementations.
-   - Shard `val` across DDP ranks with `num_workers=4`, `pin_memory=True`; cap per-genome val holdout to ~10–15% (recovering ~13k training chunks).
-3. **Step 2 — 10-minute `gh-dev` throughput probe (1 node, ~0.2 SUs):**
-   - Time 1 epoch (or 200 steps + val) on Vista H200 for `h=96` (`v2+PE`), `h=128` (`mid`), and `h=192` (`v3`) at `batch_size=16` and `32`.
-   - Confirm exact wall-time/epoch, VRAM usage, and that B19 fix brings epochs down to minutes instead of hours.
-4. **Step 3 — Clean, minimal 8-epoch screen (`h=96` first, ~15–20 min on 2× GH200, ~0.5–1 SU):**
+1. ~~Step 0 — Phase 0 diagnostics~~ **DONE** — analysis in §4.3. Verdict: Stage-1 genuinely weak on large euks; prokaryotic start errors are real and SD-confirmed; all gates point to proceeding with Phase 1 + Phase 2.
+2. ~~Step 1 — B19 vectorization~~ **DONE** (commit `420882c`, 93/93 tests pass).
+3. ~~Step 2 — throughput probe + real-data smoke~~ **DONE** — v3 bs32 measured 9:48/epoch end-to-end on real data; compute is not the bottleneck.
+4. **Step 3 — Phase 1 zero-retrain decoder fixes first (local, ~2–4 h work, 0 SUs):** Phase 0 §4.3-0B strengthens the case for doing these *before* the screen, so the screen's eval numbers already reflect them:
+   - **B12** — restrict `GCODE_STARTS[11]`/`[4]` to `ATG/GTG/TTG` (removes ~2.5× spurious candidates; SD sign test proves shifted starts are real model errors).
+   - **B9** — unclamped site-logit blending (`eps_site` saturation collapse), `p_int` unweighting calibration, move `STATE_W`/`SITE_POS_WEIGHT` into checkpoint config.
+   - **B8, B11, B13, B15–B18** — pure infra/decoder bugfixes already specified in the improvement plan.
+   - Re-run `eval_refiner_panel` on the **existing v2 bundle** with fixes applied: any improvement is a free, zero-training-cost gain and re-baselines the screen comparison.
+5. **Step 4 — Clean 8-epoch screen (`h=96` first, ~15–20 min on 2× GH200, ~0.5–1 SU):**
    - Train **`v3_minimal` (`hidden=96, dilations=[1..256], tfm_layers=2, nhead=4, tfm_pos_enc=True` — 1.08M params)** with all Phase 2A bugfixes + unified losses on the existing 63-genome panel.
    - Evaluate with `05_eval_release.sbatch` across all 16 held-out units.
-   - **Decision gate:**
-     - If `v3_minimal` (`1.08M`) clears (or nearly clears) the prokaryotic + eukaryotic gates → **run 30-epoch full train at `h=96` (or test one cheap 8-ep comparison at `h=128`, 1.89M params)**. Only touch `h=192` if `h=128` shows a clear, monotonic capacity curve still climbing on held-out exonF1!
-     - If `v3_minimal` fixes prokaryotes cleanly (expected!) but **still lags on chicken/rice** → consult Phase 0A results to pick the *actual* bottleneck:
-       - Stage-1 PR-AUC weak → frozen-backbone Stage-1 coding-head MLP (or Stage-1 v3).
-       - Stage-1 PR-AUC strong + intergenic/clade gap → refiner panel expansion (`v3b`: Aves + plants + gene-aware bulk slicing) and/or `h=128` screen.
+   - **Decision gate (updated with Phase 0 knowledge):**
+     - If `v3_minimal` clears (or nearly clears) prokaryotic + eukaryotic gates → run 30-epoch full train at `h=96` (or one cheap 8-ep `h=128` comparison). Only touch `h=192` if `h=128` shows a monotonic capacity curve still climbing on held-out exonF1.
+     - If prokaryotes fixed but **chicken/rice still lag** — now expected to be the likely outcome, since Phase 0 proved Stage-1 PR-AUC is genuinely weak (0.21/0.27) rather than prior-shifted → go straight to **frozen-backbone Stage-1 coding-head recalibration (~1–2 SUs)**; skip panel expansion unless exonF1 gaps localize to clade-specific (Aves/monocot) rather than signal-strength effects.
+     - Full Stage-1 v3 retrain (~22 SUs) only if the frozen head demonstrably lacks signal.
 
 ---
 
 ## 7. Open Decisions for Review
 
-1. **Throughput fix (B19):** Ready to implement and unit-test vectorized `_peak_loss` / `_pair_loss_exact` / `_orf_start_loss` + sharded multi-worker val in `scripts/train_refiner.py`?
-2. **Default refiner architecture for the next screen:** Drop back from `h=192, 4t` (`5.07M`, `4.4×` MACs) to **`h=96, d=256, 2t, PE` (`1.08M`, `1.12×` MACs)** first so bugfixes are isolated from capacity scaling — or run a fast side-by-side 8-epoch screen of `h=96` vs `h=128` once B19 makes screens take ~15–30 minutes?
+1. ~~**Throughput fix (B19)**~~ **RESOLVED** — implemented, tested (93/93), measured at 9:48/epoch end-to-end on real data.
+2. **Default refiner architecture for the next screen:** still open — `h=96` first (clean bugfix isolation) vs cheap side-by-side 8-epoch `h=96`/`h=128` screen (now genuinely cheap at ~10 min/epoch per config). **Phase 1 decoder fixes (Step 3) should land first either way.**
 3. **Discard `refiner_tol_v3screen.resume.pt`?** That 1-epoch checkpoint is at `h=192` and cost 12 hours only because of B19; once B19 is fixed, 1 fresh epoch takes minutes, so there is no sunk-cost reason to stay locked to `h=192`.
 4. **Stage-1 CPU speed:** Is end-user CPU annotation speed (`~8 min/Mb` today, >90% Stage-1) a near-term priority, or is GPU / cluster annotation the primary target for now?
