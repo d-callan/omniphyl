@@ -78,7 +78,19 @@ All MAC counts below are exact analytical counts per 32,768-bp chunk (`1 GMAC = 
 
 **Key structural observation:** **93.5–95.0% of refiner compute is in the full-resolution (`L=32,768`) dilated Conv1d residual blocks (`O(L · hidden²)`).** The Transformer (`L/64 = 512` tokens) is only **1.0–1.4%** of total FLOPs, and the BiGRU (`L/8 = 4,096` steps) is only **2.3–2.6%** (though BiGRU is sequential so it has higher latency-per-FLOP on GPU than Conv1d).
 
-*Verification required:* The H200 wall-time estimates above are analytical extrapolations. Before launching any multi-epoch run, we should run a **10-minute 1-epoch `gh-dev` timing probe** after fixing B19 to confirm actual sec/epoch, VRAM, and GPU utilization.
+*~~Verification required~~* **VERIFIED 2026-12-23** — post-B19 probe `scripts/probe_refiner_throughput.py` on GH200 (job `1263933`, gh-dev). Full training step (fwd + vectorized `refiner_loss` + bwd + clip + AdamW, bf16) on synthetic CDS-dense batches at production geometry, per-step mean over 40 timed steps:
+
+| Config | bs 16 ms/step (chunks/s, VRAM) | bs 32 ms/step (chunks/s, VRAM) | Pure-compute epoch, bs 32, 2× GH200 | 30-epoch full run, GPU compute only |
+|---|---:|---:|---:|---:|
+| **v2** (`h=96`, 1.0M params) | 110 ms (145 c/s, 8.6 GB) | 168 ms (191 c/s, 17.0 GB) | **~4 min** | ~2 h |
+| **mid-2t** (`h=128`, 1.89M) | 137 ms (117 c/s, 12.4 GB) | 217 ms (147 c/s, 24.7 GB) | **~5 min** | ~2.5 h |
+| **v3** (`h=192`, 5.07M) | 236 ms (68 c/s, 18.7 GB) | 363 ms (88 c/s, 37.2 GB) | **~9 min** | ~4.4 h |
+
+**Measured takeaways:**
+1. **Compute is no longer the bottleneck for any candidate.** Even v3 at bs 32 needs only ~9 min/epoch of GPU compute on 2 nodes — the analytical 15%-MFU estimates (~85 s/epoch pure compute) were too optimistic about MFU but the conclusion is unchanged: at these speeds the architecture screen is cheap and even v3's 30-epoch full run is a few hours, not days.
+2. **bs 32 beats bs 16 everywhere** (chunks/s +32%, +26%, +30% for v2/mid/v3) and v3/bs32 uses only 37 GB of 120 GB — there is headroom for bs 48–64 if wanted, though larger batches change optimization dynamics and are not needed for throughput reasons.
+3. **The 12-h/epoch timeout on job `1258842` was therefore ~98% software overhead, not v3 compute.** B19's Python-loop losses (autograd-node blowup + CUDA syncs) plus the unsharded `num_workers=0` validation pass are consistent with that gap; the real-data 1-epoch smoke (next step) will confirm how much remains in the data pipeline.
+4. **Caveat:** the probe uses synthetic inputs with fixed CDS-dense annotation density and measures no DataLoader/DDP/cache-IO cost. Real epoch wall time = compute (measured here) + pipeline overhead (unmeasured) — the gh-dev 1-epoch smoke quantifies the overhead before the screen decision.
 
 ---
 
