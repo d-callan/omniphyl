@@ -92,6 +92,11 @@ All MAC counts below are exact analytical counts per 32,768-bp chunk (`1 GMAC = 
 3. **The 12-h/epoch timeout on job `1258842` was therefore ~98% software overhead, not v3 compute.** B19's Python-loop losses (autograd-node blowup + CUDA syncs) plus the unsharded `num_workers=0` validation pass are consistent with that gap; the real-data 1-epoch smoke (next step) will confirm how much remains in the data pipeline.
 4. **Caveat:** the probe uses synthetic inputs with fixed CDS-dense annotation density and measures no DataLoader/DDP/cache-IO cost. Real epoch wall time = compute (measured here) + pipeline overhead (unmeasured) — the gh-dev 1-epoch smoke quantifies the overhead before the screen decision.
 
+**Real-data smoke VALIDATION 2026-12-23** (job `1264204`, gh-dev, v3/bs32, `EPOCHS=1`):
+- **Total job wall 9:48** including cache-skip, data pipeline build, full epoch 1 training AND the sharded validation pass — matching the probe's ~9 min/epoch pure-compute prediction. **Pipeline overhead is effectively nil post-B19**; the 12-h timeout is fully explained by the fixed software bugs.
+- **Holdout cap validated in production: 59,986 train / 6,162 val chunks** (previously 46,134 / 20,096) — the 20%-bp whole-contig cap recovered ~13.9k train chunks and shrank the redundant val pass 3.3×.
+- **Epoch-1 val metrics: nucF1 0.752, peakAcc 0.970, compAcc 0.830** (sel 0.791) — already strong after one epoch; DDP-sharded validation with unequal rank shards completed without hangs, and cross-rank metric aggregation produced identical selection metrics on both ranks.
+
 ---
 
 ## 2. Anticipated Refiner Model Size & Checkpoint Footprint
