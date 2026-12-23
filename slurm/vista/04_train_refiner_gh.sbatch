@@ -21,6 +21,12 @@ TOL=${TOL:-$SCRATCH/omniphyl-tol}
 ART=${ART:-$WORK/omniphyl-tol/artifacts}
 PY="$ENV/bin/python"; [[ -x $PY ]] || PY=python3
 S1CKPT=${S1CKPT:-$TOL/runs/stage1_tol_v2/best.pt}
+# EPOCHS / BATCH_SIZE / REFINER_OUT are overrideable so a gh-dev smoke
+# can reuse this script: EPOCHS=1 BATCH_SIZE=32 \
+#   REFINER_OUT=$TOL/runs/refiner_smoke.pt sbatch -p gh-dev -t 01:30:00 ...
+EPOCHS=${EPOCHS:-30}
+BATCH_SIZE=${BATCH_SIZE:-16}
+REFINER_OUT=${REFINER_OUT:-$TOL/runs/refiner_tol_v3.pt}
 PANEL_PLAN="$ART/refiner_v1_selection.tsv"
 # res.pkl files are keyed by accession only -- a stage1-versioned
 # dir prevents silently reusing v1 posteriors. v3 reuses the v2 cache:
@@ -77,17 +83,21 @@ ibrun -np "$SLURM_NNODES" bash -c '
       --model '"$S1CKPT"' --cache-dir '"$CACHE_DIR"' \
       '"${DATA_ARGS[*]}"' \
       --balance-genomes --amp bf16 \
-      --epochs 30 --batch-size 16 \
-      --out "'"$TOL"'/runs/refiner_tol_v3.pt" \
+      --epochs '"$EPOCHS"' --batch-size '"$BATCH_SIZE"' \
+      --out "'"$REFINER_OUT"'" \
       --resume-auto'
 
 # 3C. Bundle: unwrap DDP, strip _orig_mod. keys, CPU fp32, primitive
 #     metadata; stage1 + refiner checkpoints in one portable file.
 #     (train_refiner --out is a FILE path -- the best-epoch ckpt.)
-"$PY" "$OMNIPHYL/scripts/bundle_tol_ckpt.py" \
-  --stage1 "$S1CKPT" \
-  --refiner "$TOL/runs/refiner_tol_v3.pt" \
-  --out "$ART/omniphyl_tol_v3_bundled.pt" \
-  --metadata-json "$ART/omniphyl_tol_v3_bundled.metadata.json"
-cp "$TOL/runs/refiner_tol_v3.pt" "$ART/refiner_tol_v3.pt" 2>/dev/null || true
+if [[ $EPOCHS -ge 30 ]]; then
+  "$PY" "$OMNIPHYL/scripts/bundle_tol_ckpt.py" \
+    --stage1 "$S1CKPT" \
+    --refiner "$REFINER_OUT" \
+    --out "$ART/omniphyl_tol_v3_bundled.pt" \
+    --metadata-json "$ART/omniphyl_tol_v3_bundled.metadata.json"
+  cp "$REFINER_OUT" "$ART/refiner_tol_v3.pt" 2>/dev/null || true
+else
+  echo "smoke run (EPOCHS=$EPOCHS < 30): skipping bundle export"
+fi
 echo "refiner done -> $ART"
